@@ -1,0 +1,91 @@
+drift = "0.3"
+id = "ai-models"
+intent = "Verify ai.models: fail-closed Manifest/ModelPolicy validation, SHA-256 hash verification before admission, license and quantization allowlist enforcement, tokenizer mismatch rejection, bounded JSON manifest parsing, and atomic registry error behavior."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.models"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["models/models.v"]
+
+[cases.zero-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "models_zero_policy"
+then.ok = false
+then.error_code = "150101"
+then.category = "invalid_input"
+
+[cases.valid-manifest-and-digest-admitted]
+at = ["unit"]
+writes = []
+when.operation = "models_admit_valid"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[cases.tampered-artifact-digest-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "models_digest_mismatch"
+then.ok = false
+then.error_code = "150104"
+then.category = "corrupt"
+then.int_output = 0
+
+[cases.disallowed-license-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "models_license_denied"
+then.ok = false
+then.error_code = "150105"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.disallowed-quantization-rejected]
+at = ["unit"]
+writes = []
+when.operation = "models_quantization_denied"
+then.ok = false
+then.error_code = "150106"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.tokenizer-id-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "models_tokenizer_mismatch"
+then.ok = false
+then.error_code = "150107"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.duplicate-model-id-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "models_duplicate_id"
+then.ok = false
+then.error_code = "150109"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.oversized-manifest-json-rejected]
+at = ["unit"]
+writes = []
+when.operation = "models_parse_oversized_json"
+then.ok = false
+then.error_code = "150111"
+then.category = "limit_exceeded"
+
+[approval]
+behavior_ref = "dr2b:1d4aa6a22584"
+assurance_ref = "dr2a:5a314d1e48d5"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

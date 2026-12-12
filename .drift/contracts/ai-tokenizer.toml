@@ -1,0 +1,89 @@
+drift = "0.3"
+id = "ai-tokenizer"
+intent = "Verify ai.tokenizer: fail-closed TokenizerConfig, collision-free special tokens, UTF-8 round-trip encoding/decoding, explicit byte vs codepoint OffsetMap units, invalid UTF-8 rejection, and StreamDecoder partial multi-byte UTF-8 buffering and finalization."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.tokenizer"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["tokenizer/tokenizer.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "tok_zero_config"
+then.ok = false
+then.error_code = "150201"
+then.category = "invalid_input"
+
+[cases.special-token-collision-rejected]
+at = ["unit"]
+writes = []
+when.operation = "tok_special_collision"
+then.ok = false
+then.error_code = "150204"
+then.category = "conflict"
+
+[cases.unicode-roundtrip-and-byte-vs-codepoint-offsets]
+at = ["unit"]
+writes = []
+when.operation = "tok_unicode_offsets"
+then.ok = true
+then.error_code = ""
+then.int_output = 9
+then.int_secondary = 6
+then.bool_output = true
+
+[cases.unknown-token-reject-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "tok_unknown_reject"
+then.ok = false
+then.error_code = "150205"
+then.category = "invalid_input"
+
+[cases.stream-decoder-buffers-split-utf8-across-tokens]
+at = ["unit"]
+writes = []
+when.operation = "tok_stream_split_utf8"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 4
+
+[cases.stream-decoder-finalize-rejects-truncated-utf8]
+at = ["unit"]
+writes = []
+when.operation = "tok_stream_truncated_finalize"
+then.ok = false
+then.error_code = "150210"
+then.category = "corrupt"
+
+[cases.decode-into-short-buffer-preserves-dst]
+at = ["unit"]
+writes = []
+when.operation = "tok_decode_into_short"
+then.ok = false
+then.error_code = "150208"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.invalid-utf8-input-rejected]
+at = ["unit"]
+writes = []
+when.operation = "tok_invalid_utf8"
+then.ok = false
+then.error_code = "150203"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:678254c330bb"
+assurance_ref = "dr2a:b9301b999615"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

@@ -1,0 +1,82 @@
+drift = "0.3"
+id = "ai-generate"
+intent = "Verify ai.generate: fail-closed SamplerConfig/GenerationOptions, greedy and conditioned-seed sampling, masked sampling rejecting all-false masks, NaN logit rejection, and distinct StopReasons across EOS, max_tokens, stop_sequence, and cancellation."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.generate"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["generate/generate.v"]
+
+[cases.zero-sampler-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "gen_zero_sampler"
+then.ok = false
+then.error_code = "150801"
+then.category = "invalid_input"
+
+[cases.nan-logit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "gen_nan_logit"
+then.ok = false
+then.error_code = "150805"
+then.category = "invalid_input"
+
+[cases.masked-sampling-respects-allowed-tokens-and-rejects-empty-mask]
+at = ["unit"]
+writes = []
+when.operation = "gen_mask_all_false"
+then.ok = false
+then.error_code = "150806"
+then.category = "invalid_input"
+then.int_output = 2
+
+[cases.stream-stops-at-eos-token-with-distinct-reason]
+at = ["unit"]
+writes = []
+when.operation = "gen_stop_eos"
+then.ok = true
+then.error_code = ""
+then.status = "eos_token"
+then.int_output = 2
+then.bool_output = false
+
+[cases.stream-stops-at-max-tokens-with-distinct-reason]
+at = ["unit"]
+writes = []
+when.operation = "gen_stop_max_tokens"
+then.ok = true
+then.error_code = ""
+then.status = "max_tokens"
+then.int_output = 3
+
+[cases.stream-stops-at-stop-sequence]
+at = ["unit"]
+writes = []
+when.operation = "gen_stop_sequence"
+then.ok = true
+then.error_code = ""
+then.status = "stop_sequence"
+
+[cases.canceled-context-terminates-stream-with-canceled-reason]
+at = ["unit"]
+writes = []
+when.operation = "gen_canceled"
+then.ok = false
+then.error_code = "150811"
+then.category = "canceled"
+then.status = "canceled"
+
+[approval]
+behavior_ref = "dr2b:ca0304485797"
+assurance_ref = "dr2a:1fe42f7fbf7b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

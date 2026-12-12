@@ -1,0 +1,83 @@
+drift = "0.3"
+id = "ai-runs"
+intent = "Verify ai.runs: fail-closed RunStoreConfig/RunId validation, durable journaled step recording, crash-safe resume_run replaying recorded outputs without repeating side effects, idempotency deduplication, tenant mismatch rejection, and global budget enforcement."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.runs"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["runs/runs.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "runs_zero_config"
+then.ok = false
+then.error_code = "151201"
+then.category = "invalid_input"
+
+[cases.boundary-flags-no-identical-regen-or-effect-replay]
+at = ["unit"]
+writes = []
+when.operation = "runs_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.record-and-resume-replays-recorded-payload-verbatim]
+at = ["unit"]
+writes = []
+when.operation = "runs_record_and_resume"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "tool-result-v1"
+then.bool_output = true
+
+[cases.duplicate-idempotency-key-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "runs_duplicate_key"
+then.ok = false
+then.error_code = "151206"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.global-token-budget-exceeded-rejected]
+at = ["unit"]
+writes = []
+when.operation = "runs_budget_exceeded"
+then.ok = false
+then.error_code = "151207"
+then.category = "limit_exceeded"
+then.int_output = 1
+
+[cases.cross-tenant-resume-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "runs_tenant_mismatch"
+then.ok = false
+then.error_code = "151205"
+then.category = "conflict"
+
+[cases.reserved-uncertain-step-blocks-auto-redispatch-until-reconciled]
+at = ["unit"]
+writes = []
+when.operation = "runs_uncertain_recovery"
+then.ok = true
+then.error_code = ""
+then.status = "uncertain"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:cb697692675f"
+assurance_ref = "dr2a:5da9dd5fd8ec"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

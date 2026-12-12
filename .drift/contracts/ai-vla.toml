@@ -1,0 +1,73 @@
+drift = "0.3"
+id = "ai-vla"
+intent = "Verify ai.vla: offline-only evaluation with zero automatic physical execution, fail-closed ObservationBatch and VlaProviderRef validation, untrusted proposal scoring through ai.embodied safety envelope, and exact L2 trajectory error metrics."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.vla"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["vla/vla.v"]
+
+[cases.zero-batch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "vla_zero_batch"
+then.ok = false
+then.error_code = "152001"
+then.category = "invalid_input"
+
+[cases.boundary-flags-offline-only-no-physical-exec]
+at = ["unit"]
+writes = []
+when.operation = "vla_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.offline-eval-computes-l2-error-and-marks-untrusted]
+at = ["unit"]
+writes = []
+when.operation = "vla_eval_offline"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 500
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.ground-truth-length-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "vla_gt_mismatch"
+then.ok = false
+then.error_code = "152004"
+then.category = "invalid_input"
+
+[cases.nan-ground-truth-rejected]
+at = ["unit"]
+writes = []
+when.operation = "vla_nan_gt"
+then.ok = false
+then.error_code = "152005"
+then.category = "invalid_input"
+
+[cases.canceled-context-aborts-vla-eval]
+at = ["unit"]
+writes = []
+when.operation = "vla_canceled"
+then.ok = false
+then.error_code = "152008"
+then.category = "canceled"
+
+[approval]
+behavior_ref = "dr2b:d44548a36f60"
+assurance_ref = "dr2a:44b919d11c57"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

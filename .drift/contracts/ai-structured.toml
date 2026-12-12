@@ -1,0 +1,82 @@
+drift = "0.3"
+id = "ai-structured"
+intent = "Verify ai.structured: bounded GrammarLimits compilation, constrained decoder token masking and finalization, invalid output rejection, and strict separation between syntactic validity and semantic truth."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.structured"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["structured/structured.v"]
+
+[cases.zero-limits-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "struct_zero_limits"
+then.ok = false
+then.error_code = "150601"
+then.category = "invalid_input"
+
+[cases.syntactic-validity-never-implies-semantic-truth]
+at = ["unit"]
+writes = []
+when.operation = "struct_boundary_flag"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.choice-grammar-masks-and-finalizes-valid-choice]
+at = ["unit"]
+writes = []
+when.operation = "struct_choice_decoder"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[cases.incomplete-choice-fails-finalize]
+at = ["unit"]
+writes = []
+when.operation = "struct_choice_incomplete"
+then.ok = false
+then.error_code = "150607"
+then.category = "invalid_input"
+
+[cases.schema-exceeding-field-limit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "struct_schema_limit"
+then.ok = false
+then.error_code = "150605"
+then.category = "limit_exceeded"
+
+[cases.valid-json-violating-semantic-rule-separates-reports]
+at = ["unit"]
+writes = []
+when.operation = "struct_syntax_ok_semantic_fail"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.int_output = 0
+then.int_secondary = 1
+
+[cases.malformed-json-records-structural-violation]
+at = ["unit"]
+writes = []
+when.operation = "struct_malformed_json"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 1
+
+[approval]
+behavior_ref = "dr2b:a6515823c30d"
+assurance_ref = "dr2a:22f884388085"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

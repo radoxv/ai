@@ -1,0 +1,104 @@
+drift = "0.3"
+id = "ai-guard"
+intent = "Verify ai.guard: out-of-model data/control separation, default-deny egress allowlist and data-class enforcement, exact parameter-bound non-replayable approvals, immediate permit revocation, budget enforcement, and untrusted tool-result validation."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.guard"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["guard/guard.v"]
+
+[cases.zero-config-and-non-default-deny-egress-rejected]
+at = ["unit"]
+writes = []
+when.operation = "guard_zero_config"
+then.ok = false
+then.error_code = "150401"
+then.category = "invalid_input"
+
+[cases.boundary-flags-distinct-from-drift]
+at = ["unit"]
+writes = []
+when.operation = "guard_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.missing-capability-fails-closed-even-with-data]
+at = ["unit"]
+writes = []
+when.operation = "guard_missing_capability"
+then.ok = false
+then.error_code = "150404"
+then.category = "conflict"
+
+[cases.write-effect-requires-valid-approval-and-blocks-replay]
+at = ["unit"]
+writes = []
+when.operation = "guard_approval_non_replay"
+then.ok = false
+then.error_code = "150407"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.expired-approval-rejected]
+at = ["unit"]
+writes = []
+when.operation = "guard_approval_expired"
+then.ok = false
+then.error_code = "150408"
+then.category = "timeout"
+
+[cases.mutated-params-or-foreign-guard-invalidate-permit]
+at = ["unit"]
+writes = []
+when.operation = "guard_permit_param_mismatch"
+then.ok = false
+then.error_code = "150411"
+then.category = "conflict"
+
+[cases.revoked-permit-fails-immediately]
+at = ["unit"]
+writes = []
+when.operation = "guard_permit_revoked"
+then.ok = false
+then.error_code = "150410"
+then.category = "closed"
+
+[cases.egress-default-deny-and-data-class-enforced]
+at = ["unit"]
+writes = []
+when.operation = "guard_egress_denied"
+then.ok = false
+then.error_code = "150409"
+then.category = "conflict"
+
+[cases.budget-exceeded-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "guard_budget_exceeded"
+then.ok = false
+then.error_code = "150413"
+then.category = "limit_exceeded"
+
+[cases.tool-result-remains-untrusted-after-schema-validation]
+at = ["unit"]
+writes = []
+when.operation = "guard_tool_result_untrusted"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:8d0f9e0abbb1"
+assurance_ref = "dr2a:501a6a5bfd28"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

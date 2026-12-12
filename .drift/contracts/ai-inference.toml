@@ -1,0 +1,87 @@
+drift = "0.3"
+id = "ai-inference"
+intent = "Verify ai.inference: fail-closed InferenceOptions, policy/digest verification on session creation, zero-copy TensorInput binding, deterministic LinearModelProvider execution, NaN/shape/budget rejection, and closed-session fail-closed behavior."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.inference"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["inference/inference.v"]
+
+[cases.zero-options-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "inf_zero_options"
+then.ok = false
+then.error_code = "150701"
+then.category = "invalid_input"
+
+[cases.linear-provider-computes-exact-affine-output]
+at = ["unit"]
+writes = []
+when.operation = "inf_linear_run"
+then.ok = true
+then.error_code = ""
+then.int_output = 7000
+then.bool_output = false
+
+[cases.input-shape-mismatch-fails-without-mutating-dst]
+at = ["unit"]
+writes = []
+when.operation = "inf_shape_mismatch"
+then.ok = false
+then.error_code = "150705"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.nan-input-rejected-under-strict-policy]
+at = ["unit"]
+writes = []
+when.operation = "inf_nan_rejected"
+then.ok = false
+then.error_code = "150707"
+then.category = "invalid_input"
+
+[cases.budget-exceeded-rejected]
+at = ["unit"]
+writes = []
+when.operation = "inf_budget_exceeded"
+then.ok = false
+then.error_code = "150708"
+then.category = "limit_exceeded"
+
+[cases.provider-digest-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "inf_provider_digest_mismatch"
+then.ok = false
+then.error_code = "150713"
+then.category = "corrupt"
+
+[cases.canceled-context-aborts-run]
+at = ["unit"]
+writes = []
+when.operation = "inf_canceled"
+then.ok = false
+then.error_code = "150711"
+then.category = "canceled"
+
+[cases.closed-session-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "inf_closed"
+then.ok = false
+then.error_code = "150703"
+then.category = "closed"
+
+[approval]
+behavior_ref = "dr2b:41713c723a62"
+assurance_ref = "dr2a:44589b07fc31"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

@@ -1,0 +1,72 @@
+drift = "0.3"
+id = "ai-multimodal"
+intent = "Verify ai.multimodal: fail-closed TransformSpec/MediaLimits validation, decompression-bomb ratio and byte ceiling rejection, deterministic image batch preprocessing preserving timestamps and untrusted provenance, and bounded audio window preparation."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.multimodal"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["multimodal/multimodal.v"]
+
+[cases.zero-transform-spec-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "mm_zero_transform"
+then.ok = false
+then.error_code = "150501"
+then.category = "invalid_input"
+
+[cases.decompression-bomb-expansion-ratio-rejected]
+at = ["unit"]
+writes = []
+when.operation = "mm_decompression_bomb"
+then.ok = false
+then.error_code = "150504"
+then.category = "invalid_input"
+
+[cases.image-batch-prepares-nchw-and-preserves-timestamps]
+at = ["unit"]
+writes = []
+when.operation = "mm_prepare_image_batch"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 100500
+then.bool_output = true
+
+[cases.nan-audio-sample-rejected]
+at = ["unit"]
+writes = []
+when.operation = "mm_audio_nan_rejected"
+then.ok = false
+then.error_code = "150507"
+then.category = "invalid_input"
+
+[cases.audio-duration-exceeding-limit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "mm_audio_duration_limit"
+then.ok = false
+then.error_code = "150505"
+then.category = "limit_exceeded"
+
+[cases.valid-audio-window-preserves-untrusted-provenance]
+at = ["unit"]
+writes = []
+when.operation = "mm_audio_valid"
+then.ok = true
+then.error_code = ""
+then.int_output = 160
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:c6e885d32791"
+assurance_ref = "dr2a:91ad7af8e165"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

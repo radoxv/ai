@@ -1,0 +1,74 @@
+drift = "0.3"
+id = "ai-retrieval"
+intent = "Verify ai.retrieval: fail-closed RetrieverConfig, tenant isolation on chunk indexing, mandatory pre-retrieval access filtering via bitset before ranking/output, verifiable source-span untrusted citations, reranking, and Recall/nDCG evaluation."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.retrieval"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["retrieval/retrieval.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "ret_zero_config"
+then.ok = false
+then.error_code = "150901"
+then.category = "invalid_input"
+
+[cases.cross-tenant-chunk-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "ret_cross_tenant_chunk"
+then.ok = false
+then.error_code = "150906"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.pre-retrieval-auth-filter-blocks-disallowed-docs]
+at = ["unit"]
+writes = []
+when.operation = "ret_prefilter_blocks_unauthorized"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = true
+
+[cases.missing-auth-filter-fails-closed-when-required]
+at = ["unit"]
+writes = []
+when.operation = "ret_missing_auth_filter"
+then.ok = false
+then.error_code = "150907"
+then.category = "conflict"
+
+[cases.citations-carry-untrusted-retrieved-document-provenance]
+at = ["unit"]
+writes = []
+when.operation = "ret_citation_provenance"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.hybrid-retrieval-and-evaluate-at-k-compute-recall-and-ndcg]
+at = ["unit"]
+writes = []
+when.operation = "ret_eval_recall"
+then.ok = true
+then.error_code = ""
+then.int_output = 1000
+then.int_secondary = 1000
+
+[approval]
+behavior_ref = "dr2b:76d8c5ec579e"
+assurance_ref = "dr2a:2e742c7bba82"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

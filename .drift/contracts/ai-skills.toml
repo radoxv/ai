@@ -1,0 +1,74 @@
+drift = "0.3"
+id = "ai-skills"
+intent = "Verify ai.skills: declarative-only boundary flags, fail-closed CatalogConfig/SkillSpec validation, duplicate skill rejection, and explicit compatibility/denial reporting across capability, tool, data-class, offline, and approval requirements."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.skills"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["skills/skills.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "skills_zero_config"
+then.ok = false
+then.error_code = "151601"
+then.category = "invalid_input"
+
+[cases.boundary-flags-declarative-external-approval]
+at = ["unit"]
+writes = []
+when.operation = "skills_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.duplicate-skill-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "skills_duplicate_rejected"
+then.ok = false
+then.error_code = "151604"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.all-preconditions-met-reports-compatible]
+at = ["unit"]
+writes = []
+when.operation = "skills_compat_pass"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 0
+
+[cases.missing-right-and-approval-reported-explicitly]
+at = ["unit"]
+writes = []
+when.operation = "skills_compat_missing"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 2
+
+[cases.excessive-data-class-denies-compatibility]
+at = ["unit"]
+writes = []
+when.operation = "skills_data_class_denied"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 1
+
+[approval]
+behavior_ref = "dr2b:e6776a74171f"
+assurance_ref = "dr2a:efe1fa892d2e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

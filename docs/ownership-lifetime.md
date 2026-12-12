@@ -1,0 +1,66 @@
+# Ownership, Lifetime, and Concurrency — `radoxv/ai`
+
+`radoxv/ai` supports both V default GC and `-gc none` with **0 ASan/LSan/UBSan
+leaks** across all unit tests, law tests, external probes, and examples.
+
+## 1. Single Ownership & Idempotent `destroy()`
+
+- Every heap-owning struct exposes `pub fn (mut x T) destroy()` which frees
+  exclusively owned buffers, strings, tensors, and handles, zeroes internal
+  pointers/lengths, and is safe to call repeatedly (idempotent).
+- Borrowed views (`ai.UntrustedText` borrowed literals, `inference.TensorInput`
+  wrapping `tensor.TensorView[f64]`, `runs.RecordedResultView`,
+  `skills.SkillSpecView`) never free caller-owned storage.
+- Shallow copies of owning structs must not be destroyed twice. Callers transfer
+  ownership or construct independent copies via explicit `clone()`.
+
+## 2. Module-Specific Lifetime Contracts
+
+- **`ai.models`:** `ModelRegistry` owns deep-cloned manifests and `ModelRef`s;
+  calling `registry.destroy()` invalidates any borrowed views obtained from the
+  registry. `ModelRef` returned by value from `admit` / `find` owns cloned
+  strings and must be destroyed if owned (or `destroy()` is idempotent).
+- **`ai.tokenizer`:** `Tokenizer` owns its vocabulary tables; `OffsetMap` and
+  `StreamDecoder` own their internal buffers and must be destroyed by the
+  caller.
+- **`ai.inference`:** `TensorInput` borrows a `tensor.TensorView[f64]`. The
+  caller must keep the backing `tensor.Tensor[f64]` alive for the duration of
+  `session.run(...)`. `TensorOutput` owns its output `tensor.Tensor[f64]`.
+- **`ai.kvcache`:** `CacheLease` is a generational single-release handle
+  identifying `(cache_id, slot_handle, tenant_id)`. Releasing a lease through
+  `kv.release(mut lease)` unpins its blocks and invalidates the handle; double
+  or cross-cache release fails closed with `err_stale_lease` / `err_store_mismatch`.
+- **`ai.serving`:** `ServingScheduler` acquires a `kvcache.CacheLease` on
+  `admit` and unconditionally releases it on `complete_request`,
+  `cancel_request`, or scheduler teardown.
+- **`ai.retrieval`:** `Retriever` owns its embedded `search.fulltext.Index`,
+  `search.vector.FlatIndex`, and chunk metadata store; `RetrievalResult` owns
+  the returned `Citation` list and must be destroyed by the caller.
+- **`ai.runs`:** `RunSession` owns its `storage.journal.Journal`,
+  `state.ReceiptLedger`, and `base.resources.Budget`; call `close()` then
+  `destroy()`. On crash/restart, `resume_run` reconstructs the receipt ledger
+  from the persisted journal prefix without re-executing external effects.
+- **`ai.tiny`:** `TensorArena` operates over a bounded
+  `embedded.staticmem.MemoryRegion` + `StaticBuffer`. `evaluate_i8_into`
+  performs zero dynamic heap allocations during inference and resets the arena
+  deterministically between evaluations.
+
+## 3. Concurrency Model
+
+- **`ai.guard`:** `Guard` protects permit, approval, revocation, and audit state
+  with an internal `sync.Mutex`; revocation takes effect atomically before any
+  subsequent `verify_and_consume_permit` check.
+- **All other stateful structures** (`ModelRegistry`, `KvCache`,
+  `ServingScheduler`, `Retriever`, `RunSession`, `ToolRegistry`, `Agent`,
+  `EdgeRouter`, `TinyRuntime`) are single-owner / externally synchronized by
+  default unless explicitly documented otherwise.
+
+## 4. `-gc none` Implementation Hygiene
+
+- Pre-size arrays with `cap` and `unsafe { a.flags.set(.noslices) }` when
+  appending dynamically.
+- Never call `os.stat`, `os.mmap_open`, or `vlib/log`.
+- Destroy owned `IError` values via `base.errors.destroy_error(err)` on every
+  swallowed or remapped error path.
+- Guard multi-step initialization with `mut ok := false; defer { if !ok { ... } }`
+  so partial construction failures leak zero bytes.

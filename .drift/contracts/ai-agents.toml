@@ -1,0 +1,100 @@
+drift = "0.3"
+id = "ai-agents"
+intent = "Verify ai.agents: bounded orchestration composing ai.guard, ai.toolcall, ai.runs, ai.generate, and security.sandbox; zero direct model tool execution; replay skips re-invoking handlers; mandatory sandbox for code execution; and step/token budget stops."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.agents"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["agents/agents.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "agents_zero_config"
+then.ok = false
+then.error_code = "151701"
+then.category = "invalid_input"
+
+[cases.boundary-flags-no-direct-tool-or-ambient-authority]
+at = ["unit"]
+writes = []
+when.operation = "agents_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.guarded-tool-call-and-final-answer-succeed]
+at = ["unit"]
+writes = []
+when.operation = "agents_guarded_tool_run"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.resumed-run-replays-tool-step-without-reexecuting-handler]
+at = ["unit"]
+writes = []
+when.operation = "agents_replay_no_side_effect"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.code-exec-without-sandbox-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "agents_sandbox_required"
+then.ok = false
+then.error_code = "151706"
+then.category = "conflict"
+
+[cases.approval-required-pauses-with-pending-request]
+at = ["unit"]
+writes = []
+when.operation = "agents_approval_pause"
+then.ok = true
+then.error_code = ""
+then.status = "approval_required"
+then.bool_output = true
+
+[cases.token-budget-exhaustion-stops-agent-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "agents_budget_exceeded"
+then.ok = false
+then.error_code = "151705"
+then.category = "limit_exceeded"
+
+[cases.max-steps-terminates-loop-cleanly]
+at = ["unit"]
+writes = []
+when.operation = "agents_max_steps"
+then.ok = true
+then.error_code = ""
+then.status = "max_steps"
+then.int_output = 2
+
+[cases.canceled-context-aborts-agent-loop]
+at = ["unit"]
+writes = []
+when.operation = "agents_canceled"
+then.ok = false
+then.error_code = "151709"
+then.category = "canceled"
+
+[approval]
+behavior_ref = "dr2b:504026316b8e"
+assurance_ref = "dr2a:cf497895e31f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

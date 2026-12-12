@@ -1,0 +1,73 @@
+drift = "0.3"
+id = "ai-world"
+intent = "Verify ai.world: predictions never treated as observed facts, fail-closed WorldModelSpec/Scenario validation, mandatory positive finite uncertainty bounds on every predicted step, and accurate offline RMSE and calibration coverage."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.world"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["world/world.v"]
+
+[cases.zero-spec-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "world_zero_spec"
+then.ok = false
+then.error_code = "152101"
+then.category = "invalid_input"
+
+[cases.boundary-flags-predictions-not-facts]
+at = ["unit"]
+writes = []
+when.operation = "world_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.linear-world-model-evaluates-horizon-with-positive-uncertainty]
+at = ["unit"]
+writes = []
+when.operation = "world_eval_linear"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1000
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.zero-uncertainty-provider-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "world_zero_uncertainty"
+then.ok = false
+then.error_code = "152106"
+then.category = "invalid_input"
+
+[cases.domain-mismatch-between-spec-and-scenario-rejected]
+at = ["unit"]
+writes = []
+when.operation = "world_domain_mismatch"
+then.ok = false
+then.error_code = "152103"
+then.category = "invalid_input"
+
+[cases.canceled-context-aborts-rollout]
+at = ["unit"]
+writes = []
+when.operation = "world_canceled"
+then.ok = false
+then.error_code = "152110"
+then.category = "canceled"
+
+[approval]
+behavior_ref = "dr2b:b8d12e08899f"
+assurance_ref = "dr2a:0d44b9275d35"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

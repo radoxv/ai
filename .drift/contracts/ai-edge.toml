@@ -1,0 +1,81 @@
+drift = "0.3"
+id = "ai-edge"
+intent = "Verify ai.edge: fail-closed RoutePolicy/DeviceProfile validation, strict privacy-before-cost dominance blocking remote targets under local_only_strict/offline/sensitive data classes, optimization across eligible targets, and explicit degraded offline fallback."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.edge"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["edge/edge.v"]
+
+[cases.zero-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "edge_zero_policy"
+then.ok = false
+then.error_code = "151801"
+then.category = "invalid_input"
+
+[cases.strict-local-privacy-blocks-cheaper-remote-target]
+at = ["unit"]
+writes = []
+when.operation = "edge_privacy_before_cost"
+then.ok = true
+then.error_code = ""
+then.text_output = "local-npu"
+then.int_output = 1
+
+[cases.sensitive-data-class-blocks-remote-even-when-remote-allowed]
+at = ["unit"]
+writes = []
+when.operation = "edge_data_class_blocks_remote"
+then.ok = false
+then.error_code = "151807"
+then.category = "conflict"
+
+[cases.on-prem-private-blocks-public-cloud-picks-on-prem]
+at = ["unit"]
+writes = []
+when.operation = "edge_on_prem_private"
+then.ok = true
+then.error_code = ""
+then.text_output = "on-prem-gpu"
+then.int_output = 1
+
+[cases.offline-degraded-fallback-activates-when-explicitly-enabled]
+at = ["unit"]
+writes = []
+when.operation = "edge_offline_degraded_fallback"
+then.ok = true
+then.error_code = ""
+then.text_output = "local-cpu"
+then.bool_output = true
+
+[cases.offline-without-degraded-opt-in-fails-quality-floor]
+at = ["unit"]
+writes = []
+when.operation = "edge_quality_floor_denied"
+then.ok = false
+then.error_code = "151808"
+then.category = "unavailable"
+
+[cases.remote-allowed-for-public-data-optimizes-latency]
+at = ["unit"]
+writes = []
+when.operation = "edge_remote_allowed_public"
+then.ok = true
+then.error_code = ""
+then.text_output = "cloud-gpu"
+then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:2a3f5e2fc1a2"
+assurance_ref = "dr2a:ecdb37ec66e9"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

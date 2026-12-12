@@ -1,0 +1,74 @@
+drift = "0.3"
+id = "ai-embodied"
+intent = "Verify ai.embodied: zero physical actuation authority, fail-closed ObservationLimits/SafetyEnvelope validation, stale observation rejection, untrusted proposal enforcement, and safety-envelope evaluation requiring external controller approval."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.embodied"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["embodied/embodied.v"]
+
+[cases.zero-limits-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "emb_zero_limits"
+then.ok = false
+then.error_code = "151401"
+then.category = "invalid_input"
+
+[cases.boundary-flags-no-actuator-authority]
+at = ["unit"]
+writes = []
+when.operation = "emb_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.stale-sensor-observation-rejected]
+at = ["unit"]
+writes = []
+when.operation = "emb_stale_observation"
+then.ok = false
+then.error_code = "151404"
+then.category = "invalid_input"
+
+[cases.proposal-claiming-trusted-origin-rejected]
+at = ["unit"]
+writes = []
+when.operation = "emb_trusted_proposal_rejected"
+then.ok = false
+then.error_code = "151407"
+then.category = "conflict"
+
+[cases.in-envelope-proposal-accepted-for-external-review-only]
+at = ["unit"]
+writes = []
+when.operation = "emb_accept_for_review"
+then.ok = true
+then.error_code = ""
+then.status = "accepted_for_review"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.out-of-envelope-delta-rejected-in-report]
+at = ["unit"]
+writes = []
+when.operation = "emb_out_of_envelope"
+then.ok = true
+then.error_code = ""
+then.status = "rejected_bounds"
+then.bool_output = false
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:55b52ba2cddf"
+assurance_ref = "dr2a:d68c1f349280"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

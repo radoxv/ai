@@ -1,0 +1,80 @@
+drift = "0.3"
+id = "ai-core"
+intent = "Verify root module ai: version parity, honest authority/determinism boundary flags, monotonic taint/provenance lattice, cross-tenant rejection, safe SHA-256 prefixed formatting, and checked TokenUsage arithmetic."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["ai.v"]
+
+[cases.boundary-flags-are-honest]
+at = ["unit"]
+writes = []
+when.operation = "ai_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.text_output = "0.1.0"
+
+[cases.unset-provenance-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "ai_unset_provenance"
+then.ok = false
+then.error_code = "150003"
+then.category = "invalid_input"
+
+[cases.taint-lattice-untrusted-dominates-trusted]
+at = ["unit"]
+writes = []
+when.operation = "ai_combine_taint"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.status = "restricted_pii"
+
+[cases.cross-tenant-provenance-combine-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ai_combine_cross_tenant"
+then.ok = false
+then.error_code = "150004"
+then.category = "conflict"
+
+[cases.trusted-origin-rejected-for-untrusted-text]
+at = ["unit"]
+writes = []
+when.operation = "ai_untrusted_text_rejects_trusted"
+then.ok = false
+then.error_code = "150010"
+then.category = "invalid_input"
+
+[cases.sha256-prefix-format-rejects-short-buffer-atomically]
+at = ["unit"]
+writes = []
+when.operation = "ai_format_digest_short_dst"
+then.ok = false
+then.error_code = "150006"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.token-usage-checked-add-rejects-overflow]
+at = ["unit"]
+writes = []
+when.operation = "ai_token_usage_overflow"
+then.ok = false
+then.error_code = "150005"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:e53f7687a887"
+assurance_ref = "dr2a:ed7d290054c6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

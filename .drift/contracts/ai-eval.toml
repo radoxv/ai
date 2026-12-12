@@ -1,0 +1,111 @@
+drift = "0.3"
+id = "ai-eval"
+intent = "Verify ai.eval: fail-closed dataset/policy validation, train-vs-eval split leakage rejection, independent oracle scoring with Wilson CI and secret-redacted traces, RiskweirPolicyMeta bounds, and pure-V plumbline/riskweir neutral JSONL export."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.eval"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["eval/eval.v"]
+
+[cases.zero-regression-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "eval_zero_policy"
+then.ok = false
+then.error_code = "151001"
+then.category = "invalid_input"
+
+[cases.boundary-flags-pure-v-no-plumbline-dep]
+at = ["unit"]
+writes = []
+when.operation = "eval_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.train-eval-split-leakage-detected]
+at = ["unit"]
+writes = []
+when.operation = "eval_split_leakage"
+then.ok = false
+then.error_code = "151004"
+then.category = "conflict"
+
+[cases.suite-computes-wilson-ci-and-redacted-traces]
+at = ["unit"]
+writes = []
+when.operation = "eval_run_suite_pass"
+then.ok = true
+then.error_code = ""
+then.status = "passed"
+then.int_output = 4
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.suite-detects-regression-below-threshold]
+at = ["unit"]
+writes = []
+when.operation = "eval_run_suite_regressed"
+then.ok = true
+then.error_code = ""
+then.status = "regressed"
+then.int_output = 1
+
+[cases.riskweir-policy-meta-rejects-invalid-q-ge-theta0]
+at = ["unit"]
+writes = []
+when.operation = "eval_riskweir_policy_invalid"
+then.ok = false
+then.error_code = "151001"
+then.category = "invalid_input"
+
+[cases.riskweir-neutral-jsonl-exports-valid-schema-rows]
+at = ["unit"]
+writes = []
+when.operation = "eval_riskweir_export_valid"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 12
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "neutral"
+
+[cases.riskweir-neutral-jsonl-rejects-unpinned-digest]
+at = ["unit"]
+writes = []
+when.operation = "eval_riskweir_export_invalid_digest"
+then.ok = false
+then.error_code = "151006"
+then.category = "invalid_input"
+
+[cases.riskweir-neutral-jsonl-rejects-duplicate-unit-id]
+at = ["unit"]
+writes = []
+when.operation = "eval_riskweir_export_duplicate_unit"
+then.ok = false
+then.error_code = "151005"
+then.category = "conflict"
+
+[cases.riskweir-neutral-jsonl-into-short-buffer-preserves-dst]
+at = ["unit"]
+writes = []
+when.operation = "eval_riskweir_export_short_dst"
+then.ok = false
+then.error_code = "151009"
+then.category = "invalid_input"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:4da6eca9f36c"
+assurance_ref = "dr2a:ead083e32d30"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

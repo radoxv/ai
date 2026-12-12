@@ -1,0 +1,73 @@
+drift = "0.3"
+id = "ai-serving"
+intent = "Verify ai.serving: fail-closed AdmissionPolicy/SloConfig, bounded queue overload rejection, continuous batching respecting max_batch_tokens and tenant fairness, unconditional KV CacheLease release on complete or cancel, and TTFT/TPOT quantile metrics."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.serving"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["serving/serving.v"]
+
+[cases.zero-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "srv_zero_policy"
+then.ok = false
+then.error_code = "151501"
+then.category = "invalid_input"
+
+[cases.queue-overload-reject-immediately-preserves-kv]
+at = ["unit"]
+writes = []
+when.operation = "srv_overload_reject"
+then.ok = false
+then.error_code = "151504"
+then.category = "limit_exceeded"
+then.int_output = 1
+
+[cases.continuous-batch-respects-token-cap-and-tenant-fairness]
+at = ["unit"]
+writes = []
+when.operation = "srv_batch_fairness"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+
+[cases.cancel-request-releases-kv-lease]
+at = ["unit"]
+writes = []
+when.operation = "srv_cancel_releases_kv"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+
+[cases.complete-request-releases-kv-and-reports-slo-metrics]
+at = ["unit"]
+writes = []
+when.operation = "srv_complete_metrics"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[cases.expired-request-deadline-rejected-on-admit]
+at = ["unit"]
+writes = []
+when.operation = "srv_expired_deadline"
+then.ok = false
+then.error_code = "151507"
+then.category = "timeout"
+
+[approval]
+behavior_ref = "dr2b:072427279357"
+assurance_ref = "dr2a:81906cdcac57"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

@@ -1,0 +1,83 @@
+drift = "0.3"
+id = "ai-toolcall"
+intent = "Verify ai.toolcall: rejection of generic raw shell tools, strict schema validation before handler invocation, capability and approval enforcement through ai.guard, output schema validation, and untrusted .tool_output provenance on receipts."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.toolcall"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["toolcall/toolcall.v"]
+
+[cases.zero-registry-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "tool_zero_config"
+then.ok = false
+then.error_code = "151101"
+then.category = "invalid_input"
+
+[cases.raw-shell-tool-registration-forbidden]
+at = ["unit"]
+writes = []
+when.operation = "tool_shell_forbidden"
+then.ok = false
+then.error_code = "151104"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.duplicate-tool-name-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "tool_duplicate_rejected"
+then.ok = false
+then.error_code = "151105"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.invalid-json-args-rejected-before-handler-runs]
+at = ["unit"]
+writes = []
+when.operation = "tool_invalid_args_no_exec"
+then.ok = false
+then.error_code = "151107"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.missing-capability-blocks-handler-execution]
+at = ["unit"]
+writes = []
+when.operation = "tool_capability_denied_no_exec"
+then.ok = false
+then.error_code = "151111"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.authorized-typed-call-returns-untrusted-receipt]
+at = ["unit"]
+writes = []
+when.operation = "tool_valid_call"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.schema-violating-handler-result-rejected]
+at = ["unit"]
+writes = []
+when.operation = "tool_invalid_result"
+then.ok = false
+then.error_code = "151108"
+then.category = "corrupt"
+
+[approval]
+behavior_ref = "dr2b:0b5bea572e77"
+assurance_ref = "dr2a:93d300176773"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

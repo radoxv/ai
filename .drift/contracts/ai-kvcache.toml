@@ -1,0 +1,97 @@
+drift = "0.3"
+id = "ai-kvcache"
+intent = "Verify ai.kvcache: fail-closed KvCacheConfig, checked block-byte overflow, strict cross-tenant and cross-model prefix isolation, pinned block non-eviction, single-release generational CacheLease, and LRU eviction conservation."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.kvcache"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["kvcache/kvcache.v"]
+
+[cases.zero-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "kv_zero_config"
+then.ok = false
+then.error_code = "150301"
+then.category = "invalid_input"
+
+[cases.same-tenant-model-prefix-reused]
+at = ["unit"]
+writes = []
+when.operation = "kv_prefix_reuse_same_tenant"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[cases.cross-tenant-prefix-never-shared]
+at = ["unit"]
+writes = []
+when.operation = "kv_cross_tenant_isolated"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+
+[cases.cross-model-digest-prefix-never-shared]
+at = ["unit"]
+writes = []
+when.operation = "kv_cross_model_isolated"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+
+[cases.pinned-blocks-not-evicted-when-full]
+at = ["unit"]
+writes = []
+when.operation = "kv_pinned_full_rejects"
+then.ok = false
+then.error_code = "150304"
+then.category = "limit_exceeded"
+then.int_output = 2
+
+[cases.double-release-lease-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "kv_double_release"
+then.ok = false
+then.error_code = "150305"
+then.category = "conflict"
+
+[cases.cross-cache-release-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "kv_cross_store_release"
+then.ok = false
+then.error_code = "150306"
+then.category = "conflict"
+
+[cases.block-geometry-overflow-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "kv_block_overflow"
+then.ok = false
+then.error_code = "150307"
+then.category = "invalid_input"
+
+[cases.lru-evicts-unpinned-blocks-preserving-conservation]
+at = ["unit"]
+writes = []
+when.operation = "kv_lru_eviction"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:9400f48dc83a"
+assurance_ref = "dr2a:f170f8ce9a89"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

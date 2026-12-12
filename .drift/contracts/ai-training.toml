@@ -1,0 +1,72 @@
+drift = "0.3"
+id = "ai-training"
+intent = "Verify ai.training: fail-closed OptimizerSpec/TrainingConfig validation, train/val/test split leakage rejection, pure-V autodiff gradient descent step reducing loss, SHA-256 checkpoint integrity verification, and base-model/license-bound AdapterWeights."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.training"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["training/training.v"]
+
+[cases.zero-optimizer-spec-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "train_zero_optimizer"
+then.ok = false
+then.error_code = "151301"
+then.category = "invalid_input"
+
+[cases.split-overlap-between-train-and-test-rejected]
+at = ["unit"]
+writes = []
+when.operation = "train_split_leakage"
+then.ok = false
+then.error_code = "151304"
+then.category = "conflict"
+
+[cases.reference-autodiff-step-reduces-squared-loss]
+at = ["unit"]
+writes = []
+when.operation = "train_autodiff_step"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.nan-input-rejected-without-mutating-weights]
+at = ["unit"]
+writes = []
+when.operation = "train_nan_atomic"
+then.ok = false
+then.error_code = "151308"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.checkpoint-verifies-integrity-and-rejects-wrong-base]
+at = ["unit"]
+writes = []
+when.operation = "train_checkpoint_mismatch"
+then.ok = false
+then.error_code = "151305"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.adapter-weights-enforce-base-digest-and-license-match]
+at = ["unit"]
+writes = []
+when.operation = "train_adapter_license_mismatch"
+then.ok = false
+then.error_code = "151306"
+then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:b992ff40b1e9"
+assurance_ref = "dr2a:a37d2b92800a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z

@@ -1,0 +1,73 @@
+drift = "0.3"
+id = "ai-tiny"
+intent = "Verify ai.tiny: zero desktop tensor compatibility and zero heap allocation during eval, staticmem.MemoryRegion permission and capacity checks, unsupported op rejection, exact widened i64 quantized i8 dense/ReLU evaluation, and peak RAM reporting."
+
+[use]
+profile = "ai-api@1"
+
+[scope]
+surface = "ai.tiny"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["tiny/tiny.v"]
+
+[cases.zero-profile-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "tiny_zero_profile"
+then.ok = false
+then.error_code = "151901"
+then.category = "invalid_input"
+
+[cases.boundary-flags-no-desktop-compat-no-eval-heap]
+at = ["unit"]
+writes = []
+when.operation = "tiny_boundary_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.read-only-memory-region-rejected]
+at = ["unit"]
+writes = []
+when.operation = "tiny_ro_region_rejected"
+then.ok = false
+then.error_code = "151906"
+then.category = "conflict"
+
+[cases.arena-smaller-than-required-ram-rejected]
+at = ["unit"]
+writes = []
+when.operation = "tiny_arena_too_small"
+then.ok = false
+then.error_code = "151905"
+then.category = "limit_exceeded"
+
+[cases.unsupported-relu-op-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "tiny_unsupported_op"
+then.ok = false
+then.error_code = "151904"
+then.category = "unsupported"
+
+[cases.quantized-i8-dense-relu-matches-widened-i64-oracle]
+at = ["unit"]
+writes = []
+when.operation = "tiny_eval_dense_relu"
+then.ok = true
+then.error_code = ""
+then.int_output = 25
+then.int_secondary = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:8cdc0ccc62ba"
+assurance_ref = "dr2a:317de35825c5"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T20:10:27Z
