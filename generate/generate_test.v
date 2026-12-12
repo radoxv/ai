@@ -1,0 +1,508 @@
+module generate
+
+import ai.tokenizer
+import base.context as bctx
+import base.errors
+import base.resources
+import math
+
+fn make_gen_tokenizer() tokenizer.Tokenizer {
+	cfg := tokenizer.TokenizerConfig{
+		vocab_version:          'v1'
+		corpus_id:              'test-corpus'
+		offset_unit:            .bytes
+		unknown_policy:         .reject
+		max_input_bytes:        1024
+		max_output_tokens:      64
+		allow_special_in_input: true
+	}
+	vocab := ['hi', 'there', '!', 'END']
+	defer {
+		unsafe { (&array(&vocab)).free() }
+	}
+	specials := [
+		tokenizer.SpecialTokenSpec{
+			id:   4
+			text: '<eos>'
+			kind: .eos
+		},
+	]
+	defer {
+		unsafe { specials.free() }
+	}
+	return tokenizer.new_tokenizer(cfg, vocab, specials) or { panic('tokenizer init failed') }
+}
+
+fn make_gen_budget(hard u64) resources.Budget {
+	return resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(hard)
+			hard: resources.finite_limit(hard)
+		}
+		max_active_leases: 8
+	}) or { panic('budget init failed') }
+}
+
+fn greedy_sampler_cfg() SamplerConfig {
+	return SamplerConfig{
+		strategy:           .greedy
+		temperature:        1.0
+		top_k:              1
+		top_p:              1.0
+		seed:               42
+		rng_algo:           .pcg32_v1
+		repetition_penalty: 1.0
+	}
+}
+
+fn test_zero_configs_fail_closed() {
+	assert !guarantees_cross_hardware_determinism()
+
+	zero_sc := SamplerConfig{}
+	if _ := zero_sc.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	zero_go := GenerationOptions{}
+	if _ := zero_go.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	zero_ref := TokenGeneratorRef{}
+	if _ := zero_ref.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+}
+
+fn test_sampler_greedy_reproducible_masked_and_nan() {
+	// Greedy argmax oracle with tie-breaking (smallest index wins)
+	mut gs := new_sampler(greedy_sampler_cfg()) or { panic(err) }
+	defer {
+		gs.destroy()
+		gs.destroy()
+	}
+	assert gs.is_valid()
+	l1 := [1.0, 5.0, 5.0, 2.0]
+	defer {
+		unsafe { l1.free() }
+	}
+	assert (gs.sample_next(l1) or { panic(err) }) == tokenizer.TokenId(1)
+
+	// Masked sampling restricts to allowed indices
+	l2 := [1.0, 5.0, 4.0, 2.0]
+	defer {
+		unsafe { l2.free() }
+	}
+	m2 := [true, false, true, false]
+	defer {
+		unsafe { m2.free() }
+	}
+	assert (gs.sample_with_mask(l2, m2) or { panic(err) }) == tokenizer.TokenId(2)
+
+	// All-false mask fails with err_all_masked
+	l3 := [1.0, 2.0, 3.0]
+	defer {
+		unsafe { l3.free() }
+	}
+	m3 := [false, false, false]
+	defer {
+		unsafe { m3.free() }
+	}
+	if _ := gs.sample_with_mask(l3, m3) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_all_masked
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	// NaN logit rejected
+	ln := [1.0, math.nan(), 3.0]
+	defer {
+		unsafe { ln.free() }
+	}
+	if _ := gs.sample_next(ln) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	// Same-seed stochastic reproducibility (top-k + top-p)
+	st_cfg := SamplerConfig{
+		strategy:           .temperature_top_k_top_p
+		temperature:        0.8
+		top_k:              3
+		top_p:              0.95
+		seed:               123456
+		rng_algo:           .xoshiro256ss_v1
+		repetition_penalty: 1.0
+	}
+	mut s1 := new_sampler(st_cfg) or { panic(err) }
+	defer {
+		s1.destroy()
+	}
+	mut s2 := new_sampler(st_cfg) or { panic(err) }
+	defer {
+		s2.destroy()
+	}
+	logits := [0.1, 1.2, 2.3, 0.4, 1.9]
+	defer {
+		unsafe { logits.free() }
+	}
+	for _ in 0 .. 16 {
+		a := s1.sample_next(logits) or { panic(err) }
+		b := s2.sample_next(logits) or { panic(err) }
+		assert a == b
+	}
+}
+
+fn test_token_stream_stop_reasons_and_cancellation() ! {
+	mut tok_box := []tokenizer.Tokenizer{len: 1, cap: 1}
+	tok_box[0] = make_gen_tokenizer()
+	tok_ref := unsafe { &tok_box[0] }
+	defer {
+		tok_box[0].destroy()
+		unsafe { tok_box.free() }
+	}
+	ctx := bctx.background()
+	mut budget := make_gen_budget(64)
+	defer {
+		budget.destroy()
+	}
+	prompt := [tokenizer.TokenId(0)]
+	defer {
+		unsafe { prompt.free() }
+	}
+
+	// 1. EOS token stop reason (emits 2 tokens then hits token 4 = <eos>)
+	r_eos_0 := [0.0, 5.0, 0.0, 0.0, 0.0]
+	r_eos_1 := [0.0, 0.0, 5.0, 0.0, 0.0]
+	r_eos_2 := [0.0, 0.0, 0.0, 0.0, 5.0]
+	rows_eos := [r_eos_0, r_eos_1, r_eos_2]
+	defer {
+		unsafe {
+			r_eos_0.free()
+			r_eos_1.free()
+			r_eos_2.free()
+			rows_eos.free()
+		}
+	}
+	mut gen_eos_box := []LogitTableGenerator{len: 1, cap: 1}
+	gen_eos_box[0] = new_logit_table_generator(rows_eos, 5, 'table-eos') or { panic(err) }
+	gen_eos_ref := unsafe { &gen_eos_box[0] }
+	defer {
+		gen_eos_box[0].destroy()
+		gen_eos_box[0].destroy()
+		unsafe { gen_eos_box.free() }
+	}
+	opts_eos := GenerationOptions{
+		max_new_tokens:    10
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		eos_token_id:      tokenizer.TokenId(4)
+		has_eos_token:     true
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_eos_box := []TokenStream{len: 1, cap: 1}
+	st_eos_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_eos_ref),
+		opts_eos)!
+	defer {
+		st_eos_box[0].destroy()
+		st_eos_box[0].destroy()
+		unsafe { st_eos_box.free() }
+	}
+	assert st_eos_box[0].is_valid()
+	mut emitted_eos := 0
+	for {
+		mut ch, has_more := st_eos_box[0].next(&ctx, mut budget) or { panic(err) }
+		if !has_more {
+			break
+		}
+		emitted_eos++
+		ch.destroy()
+		ch.destroy()
+	}
+	assert emitted_eos == 2
+	assert st_eos_box[0].stop_reason() == .eos_token
+	u_eos := st_eos_box[0].usage() or { panic(err) }
+	assert u_eos.prompt_tokens == 1
+	assert u_eos.completion_tokens == 2
+
+	// 2. max_tokens stop reason
+	r_max_0 := [5.0, 0.0, 0.0, 0.0, 0.0]
+	rows_max := [r_max_0]
+	defer {
+		unsafe {
+			r_max_0.free()
+			rows_max.free()
+		}
+	}
+	mut gen_max_box := []LogitTableGenerator{len: 1, cap: 1}
+	gen_max_box[0] = new_logit_table_generator(rows_max, 5, 'table-max') or { panic(err) }
+	gen_max_ref := unsafe { &gen_max_box[0] }
+	defer {
+		gen_max_box[0].destroy()
+		unsafe { gen_max_box.free() }
+	}
+	opts_max := GenerationOptions{
+		max_new_tokens:    3
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_max_box := []TokenStream{len: 1, cap: 1}
+	st_max_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_max_ref),
+		opts_max)!
+	defer {
+		st_max_box[0].destroy()
+		unsafe { st_max_box.free() }
+	}
+	mut emitted_max := 0
+	for {
+		mut ch, has_more := st_max_box[0].next(&ctx, mut budget) or { panic(err) }
+		if !has_more {
+			break
+		}
+		emitted_max++
+		ch.destroy()
+	}
+	assert emitted_max == 3
+	assert st_max_box[0].stop_reason() == .max_tokens
+
+	// 3. stop_sequence stop reason
+	r_seq_0 := [0.0, 5.0, 0.0, 0.0, 0.0]
+	r_seq_1 := [0.0, 0.0, 0.0, 5.0, 0.0]
+	rows_seq := [r_seq_0, r_seq_1]
+	defer {
+		unsafe {
+			r_seq_0.free()
+			r_seq_1.free()
+			rows_seq.free()
+		}
+	}
+	mut gen_seq_box := []LogitTableGenerator{len: 1, cap: 1}
+	gen_seq_box[0] = new_logit_table_generator(rows_seq, 5, 'table-seq') or { panic(err) }
+	gen_seq_ref := unsafe { &gen_seq_box[0] }
+	defer {
+		gen_seq_box[0].destroy()
+		unsafe { gen_seq_box.free() }
+	}
+	stop_seqs := ['END']
+	defer {
+		unsafe { (&array(&stop_seqs)).free() }
+	}
+	opts_seq := GenerationOptions{
+		max_new_tokens:    10
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		stop_sequences:    stop_seqs
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_seq_box := []TokenStream{len: 1, cap: 1}
+	st_seq_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_seq_ref),
+		opts_seq)!
+	defer {
+		st_seq_box[0].destroy()
+		unsafe { st_seq_box.free() }
+	}
+	mut c1, ok1 := st_seq_box[0].next(&ctx, mut budget) or { panic(err) }
+	assert ok1 && c1.text == 'there'
+	c1.destroy()
+	_, ok2 := st_seq_box[0].next(&ctx, mut budget) or { panic(err) }
+	assert !ok2
+	assert st_seq_box[0].stop_reason() == .stop_sequence
+
+	// 4. Cancellation stop reason
+	mut root_ctx := bctx.background()
+	defer {
+		root_ctx.destroy()
+	}
+	mut cctx, mut cancel := bctx.with_cancel_bounded(mut root_ctx, 4, 4) or { panic(err) }
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	cancel.cancel()
+	mut st_can_box := []TokenStream{len: 1, cap: 1}
+	st_can_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_max_ref),
+		opts_max)!
+	defer {
+		st_can_box[0].destroy()
+		unsafe { st_can_box.free() }
+	}
+	if _, _ := st_can_box[0].next(&cctx, mut budget) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		assert errors.category_of(err) == .canceled
+		errors.destroy_error(err)
+	}
+	assert st_can_box[0].stop_reason() == .canceled
+
+	// 5. Budget exhausted stop reason
+	mut zero_budget := make_gen_budget(1)
+	defer {
+		zero_budget.destroy()
+	}
+	mut hold_lease := zero_budget.acquire(1) or { panic(err) }
+	defer {
+		hold_lease.release()
+	}
+	mut st_bud_box := []TokenStream{len: 1, cap: 1}
+	st_bud_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_max_ref),
+		opts_max)!
+	defer {
+		st_bud_box[0].destroy()
+		unsafe { st_bud_box.free() }
+	}
+	if _, _ := st_bud_box[0].next(&ctx, mut zero_budget) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert st_bud_box[0].stop_reason() == .budget_exhausted
+
+	// 6. Close fails closed
+	st_max_box[0].close()
+	if _, _ := st_max_box[0].next(&ctx, mut budget) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		assert errors.category_of(err) == .closed
+		errors.destroy_error(err)
+	}
+}
+
+struct ManualClockState {
+mut:
+	now_ns u64
+}
+
+fn manual_clock_now(user_data voidptr) u64 {
+	st := unsafe { &ManualClockState(user_data) }
+	return st.now_ns
+}
+
+fn test_budget_exhaustion_after_n_tokens_and_max_time_ms() ! {
+	mut tok_box := []tokenizer.Tokenizer{len: 1, cap: 1}
+	tok_box[0] = make_gen_tokenizer()
+	tok_ref := unsafe { &tok_box[0] }
+	defer {
+		tok_box[0].destroy()
+		unsafe { tok_box.free() }
+	}
+	prompt := [tokenizer.TokenId(0)]
+	defer {
+		unsafe { prompt.free() }
+	}
+	r0 := [5.0, 0.0, 0.0, 0.0, 0.0]
+	rows := [r0]
+	defer {
+		unsafe {
+			r0.free()
+			rows.free()
+		}
+	}
+	mut gen_box := []LogitTableGenerator{len: 1, cap: 1}
+	gen_box[0] = new_logit_table_generator(rows, 5, 'table-bud-time') or { panic(err) }
+	gen_ref := unsafe { &gen_box[0] }
+	defer {
+		gen_box[0].destroy()
+		unsafe { gen_box.free() }
+	}
+
+	// 1. Budget = 3 with max_new_tokens = 10 emits 3 tokens then fails with err_budget_exceeded.
+	ctx := bctx.background()
+	mut bud3 := make_gen_budget(3)
+	defer {
+		bud3.destroy()
+	}
+	opts10 := GenerationOptions{
+		max_new_tokens:    10
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st1_box := []TokenStream{len: 1, cap: 1}
+	st1_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_ref),
+		opts10)!
+	defer {
+		st1_box[0].destroy()
+		unsafe { st1_box.free() }
+	}
+	mut emitted := 0
+	for _ in 0 .. 3 {
+		mut ch, ok := st1_box[0].next(&ctx, mut bud3)!
+		assert ok
+		emitted++
+		ch.destroy()
+	}
+	assert emitted == 3
+	if _, _ := st1_box[0].next(&ctx, mut bud3) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert st1_box[0].stop_reason() == .budget_exhausted
+
+	// 2. Manual clock advancing past max_time_ms fails with err_deadline_exceeded.
+	mut clk_state := ManualClockState{
+		now_ns: 1_000_000_000
+	}
+	clk_src := bctx.new_monotonic_source(manual_clock_now, voidptr(&clk_state), 1)!
+	mut clk_ctx := bctx.background_with_clock(clk_src)!
+	defer {
+		clk_ctx.destroy()
+	}
+	mut bud10 := make_gen_budget(16)
+	defer {
+		bud10.destroy()
+	}
+	opts_t := GenerationOptions{
+		max_new_tokens:    10
+		max_prompt_tokens: 16
+		max_time_ms:       50
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st2_box := []TokenStream{len: 1, cap: 1}
+	st2_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_ref),
+		opts_t)!
+	defer {
+		st2_box[0].destroy()
+		unsafe { st2_box.free() }
+	}
+	mut ch0, ok0 := st2_box[0].next(&clk_ctx, mut bud10)!
+	assert ok0
+	ch0.destroy()
+	clk_state.now_ns += u64(50) * u64(1_000_000)
+	if _, _ := st2_box[0].next(&clk_ctx, mut bud10) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		assert errors.category_of(err) == .timeout
+		errors.destroy_error(err)
+	}
+	assert st2_box[0].stop_reason() == .deadline_exceeded
+}

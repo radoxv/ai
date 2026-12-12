@@ -118,14 +118,15 @@ struct StoredStep {
 	step_seq        u64
 	idempotency_key string
 	kind            StepKind
-	status          StepStatus
-	request_digest  inspect.Digest
-	payload         []u8
-	error_code      int
-	provenance      ai.ProvenanceTag
-	tokens_used     u64
-	effects_used    u64
-	recorded_at_ns  u64
+mut:
+	status         StepStatus
+	request_digest inspect.Digest
+	payload        []u8
+	error_code     int
+	provenance     ai.ProvenanceTag
+	tokens_used    u64
+	effects_used   u64
+	recorded_at_ns u64
 }
 
 // RunSession manages a single durable run backed by storage.journal and state.ReceiptLedger.
@@ -152,16 +153,282 @@ pub fn replays_external_side_effects() bool {
 	return false
 }
 
+const run_record_magic = [u8(`A`), `I`, `R`, `N`]!
+const run_record_version = u16(1)
+const run_rec_header = u8(1)
+const run_rec_step = u8(2)
+const hex_chars = '0123456789abcdef'
+
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
+fn free_str(s string) {
+	if s != '' {
+		unsafe { s.free() }
+	}
+}
+
+fn clone_bytes(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut out := []u8{len: src.len, cap: src.len}
+	for i in 0 .. src.len {
+		out[i] = src[i]
+	}
+	return out
+}
+
+fn free_bytes(b []u8) {
+	if b.cap > 0 {
+		unsafe { b.free() }
+	}
+}
+
+fn append_u16_le(mut buf []u8, v u16) {
+	buf << u8(v & 0xff)
+	buf << u8((v >> 8) & 0xff)
+}
+
+fn append_u32_le(mut buf []u8, v u32) {
+	buf << u8(v & 0xff)
+	buf << u8((v >> 8) & 0xff)
+	buf << u8((v >> 16) & 0xff)
+	buf << u8((v >> 24) & 0xff)
+}
+
+fn append_u64_le(mut buf []u8, v u64) {
+	for i in 0 .. 8 {
+		buf << u8((v >> u64(i * 8)) & 0xff)
+	}
+}
+
+fn append_str_lp(mut buf []u8, s string) {
+	append_u32_le(mut buf, u32(s.len))
+	for b in s {
+		buf << b
+	}
+}
+
+fn append_bytes_lp(mut buf []u8, data []u8) {
+	append_u32_le(mut buf, u32(data.len))
+	for b in data {
+		buf << b
+	}
+}
+
+fn append_digest(mut buf []u8, d inspect.Digest) {
+	if d.is_valid() {
+		buf << u8(1)
+		raw := d.bytes()
+		for i in 0 .. 32 {
+			buf << raw[i]
+		}
+	} else {
+		buf << u8(0)
+	}
+}
+
+fn read_u16_le(buf []u8, pos int) !(u16, int) {
+	if pos < 0 || buf.len - pos < 2 {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'unexpected EOF reading u16')
+	}
+	v := u16(buf[pos]) | (u16(buf[pos + 1]) << 8)
+	return v, pos + 2
+}
+
+fn read_u32_le(buf []u8, pos int) !(u32, int) {
+	if pos < 0 || buf.len - pos < 4 {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'unexpected EOF reading u32')
+	}
+	v := u32(buf[pos]) | (u32(buf[pos + 1]) << 8) | (u32(buf[pos + 2]) << 16) | (u32(buf[pos + 3]) << 24)
+	return v, pos + 4
+}
+
+fn read_u64_le(buf []u8, pos int) !(u64, int) {
+	if pos < 0 || buf.len - pos < 8 {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'unexpected EOF reading u64')
+	}
+	mut v := u64(0)
+	for i in 0 .. 8 {
+		v |= u64(buf[pos + i]) << u64(i * 8)
+	}
+	return v, pos + 8
+}
+
+fn read_str_lp(buf []u8, pos int) !(string, int) {
+	n, p1 := read_u32_le(buf, pos)!
+	if p1 > buf.len || u64(n) > u64(buf.len - p1) {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'corrupt string length in journal')
+	}
+	if n == 0 {
+		return '', p1
+	}
+	mut out := []u8{len: int(n), cap: int(n)}
+	for i in 0 .. int(n) {
+		out[i] = buf[p1 + i]
+	}
+	s := out.bytestr()
+	unsafe {
+		out.free()
+	}
+	return s, p1 + int(n)
+}
+
+fn read_bytes_lp(buf []u8, pos int) !([]u8, int) {
+	n, p1 := read_u32_le(buf, pos)!
+	if p1 > buf.len || u64(n) > u64(buf.len - p1) {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'corrupt byte length in journal')
+	}
+	if n == 0 {
+		return []u8{}, p1
+	}
+	mut out := []u8{len: int(n), cap: int(n)}
+	for i in 0 .. int(n) {
+		out[i] = buf[p1 + i]
+	}
+	return out, p1 + int(n)
+}
+
+fn read_digest(buf []u8, pos int) !(inspect.Digest, int) {
+	if pos < 0 || buf.len - pos < 1 {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'unexpected EOF reading digest flag')
+	}
+	flag := buf[pos]
+	p1 := pos + 1
+	if flag == 0 {
+		return inspect.Digest{}, p1
+	}
+	if flag != 1 || buf.len - p1 < 32 {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'corrupt digest in journal')
+	}
+	mut hex_buf := unsafe { malloc(65) }
+	for i in 0 .. 32 {
+		b := buf[p1 + i]
+		unsafe {
+			hex_buf[i * 2] = hex_chars[(b >> 4) & 0x0f]
+			hex_buf[i * 2 + 1] = hex_chars[b & 0x0f]
+		}
+	}
+	unsafe {
+		hex_buf[64] = 0
+	}
+	d := inspect.digest_from_hex(unsafe { tos(hex_buf, 64) }) or {
+		unsafe { free(hex_buf) }
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid digest hex in journal')
+	}
+	unsafe { free(hex_buf) }
+	return d, p1 + 32
+}
+
+fn encode_run_header(run_id RunId) []u8 {
+	mut buf := []u8{cap: 16 + run_id.tenant_id.len + run_id.id.len}
+	for b in run_record_magic {
+		buf << b
+	}
+	append_u16_le(mut buf, run_record_version)
+	buf << run_rec_header
+	append_str_lp(mut buf, run_id.tenant_id)
+	append_str_lp(mut buf, run_id.id)
+	return buf
+}
+
+fn encode_step_record(st StoredStep) []u8 {
+	mut buf := []u8{cap: 128 + st.idempotency_key.len + st.provenance.source_id.len + st.provenance.tenant_id.len + st.payload.len}
+	for b in run_record_magic {
+		buf << b
+	}
+	append_u16_le(mut buf, run_record_version)
+	buf << run_rec_step
+	append_str_lp(mut buf, st.idempotency_key)
+	buf << u8(st.kind)
+	buf << u8(st.status)
+	append_digest(mut buf, st.request_digest)
+	append_u64_le(mut buf, u64(i64(st.error_code)))
+	append_u64_le(mut buf, st.tokens_used)
+	append_u64_le(mut buf, st.effects_used)
+	append_u64_le(mut buf, st.recorded_at_ns)
+	buf << u8(st.provenance.origin)
+	buf << u8(st.provenance.data_class)
+	append_str_lp(mut buf, st.provenance.source_id)
+	append_str_lp(mut buf, st.provenance.tenant_id)
+	append_digest(mut buf, st.provenance.content_digest)
+	append_bytes_lp(mut buf, st.payload)
+	return buf
+}
+
+fn to_receipt_status(s StepStatus) state.ReceiptStatus {
+	return match s {
+		.succeeded { .succeeded }
+		.failed { .failed_permanent }
+		.uncertain { .uncertain }
+		.replayed { .succeeded }
+		.unset { .unset }
+	}
+}
+
+fn map_journal_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == journal.err_corrupt_record {
+		return errors.new_literal(err_corrupt_journal, .corrupt, 'corrupt journal record')
+	}
+	if code == journal.err_limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'journal limit exceeded')
+	}
+	if code == journal.err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'journal operation canceled')
+	}
+	if code == journal.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'journal deadline exceeded')
+	}
+	return errors.new_literal(err_io_failed, .unavailable, 'journal I/O failed')
+}
+
+fn free_stored_step(st StoredStep) {
+	free_str(st.idempotency_key)
+	free_str(st.provenance.source_id)
+	free_str(st.provenance.tenant_id)
+	free_bytes(st.payload)
+}
+
+fn (mut s RunSession) append_stored_step(st StoredStep) {
+	if s.steps.len < s.steps.cap {
+		s.steps << st
+		return
+	}
+	new_cap := if s.steps.cap == 0 { 16 } else { s.steps.cap * 2 }
+	mut next := []StoredStep{len: s.steps.len + 1, cap: new_cap}
+	for i in 0 .. s.steps.len {
+		next[i] = s.steps[i]
+	}
+	next[s.steps.len] = st
+	unsafe {
+		if s.steps.cap > 0 {
+			s.steps.free()
+		}
+	}
+	s.steps = next
+}
+
 // validate verifies non-empty safe tenant_id and id on RunId.
 pub fn (r RunId) validate() ! {
-	_ = r
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !ai.is_safe_id(r.tenant_id) || !ai.is_safe_id(r.id) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid RunId tenant_id or id')
+	}
 }
 
 // validate verifies StepInput fields, non-unset enums, and provenance.
 pub fn (s StepInput) validate() ! {
-	_ = s
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !ai.is_safe_id(s.idempotency_key) || s.kind == .unset || s.status == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid StepInput key, kind, or status')
+	}
+	s.provenance.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid StepInput provenance')
+	}
 }
 
 // is_valid reports whether RunCheckpoint is initialized with a valid state digest.
@@ -171,24 +438,580 @@ pub fn (c RunCheckpoint) is_valid() bool {
 
 // validate checks RunStoreConfig journal settings, step/payload caps, budgets, and clock.
 pub fn (c RunStoreConfig) validate() ! {
-	_ = c
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if c.journal_path == '' || c.max_steps <= 0 || c.max_payload_bytes <= 0 || !c.clock.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid RunStoreConfig')
+	}
+	c.journal_cfg.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid journal_cfg')
+	}
+	c.receipt_cfg.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid receipt_cfg')
+	}
+	if c.receipt_cfg.max_id_bytes < 128 || c.receipt_cfg.max_entries < c.max_steps
+		|| c.receipt_cfg.max_payload_bytes < c.max_payload_bytes {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'receipt_cfg limits incompatible with RunStoreConfig')
+	}
+	c.global_token_budget.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid global_token_budget')
+	}
+	c.global_effect_budget.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid global_effect_budget')
+	}
+}
+
+fn replay_journal_records(ctx &bctx.Context, run_id RunId, mut jrn journal.Journal, mut ledger state.ReceiptLedger, mut token_quota resources.Quota, mut effect_quota resources.Quota, mut steps []StoredStep) !bool {
+	cur_val := jrn.replay_from(1) or { return map_journal_err(err) }
+	mut cur := unsafe { &journal.ReplayCursor(malloc(int(sizeof(journal.ReplayCursor)))) }
+	unsafe {
+		*cur = cur_val
+	}
+	mut saw_header := false
+	for {
+		rec_val, has_more := cur.next(ctx, mut jrn) or {
+			cur.destroy()
+			unsafe { free(cur) }
+			return map_journal_err(err)
+		}
+		if !has_more {
+			break
+		}
+		mut rec := unsafe { &journal.Record(malloc(int(sizeof(journal.Record)))) }
+		unsafe {
+			*rec = rec_val
+		}
+		if rec.kind() == .snapshot_marker {
+			rec.destroy()
+			unsafe { free(rec) }
+			continue
+		}
+		rec_seq := rec.seq()
+		data := rec.payload_view()
+		if data.len < 7 || data[0] != run_record_magic[0] || data[1] != run_record_magic[1]
+			|| data[2] != run_record_magic[2] || data[3] != run_record_magic[3] {
+			rec.destroy()
+			unsafe { free(rec) }
+			cur.destroy()
+			unsafe { free(cur) }
+			return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid run record magic')
+		}
+		mut pos := 4
+		ver, p_ver := read_u16_le(data, pos) or {
+			rec.destroy()
+			unsafe { free(rec) }
+			cur.destroy()
+			unsafe { free(cur) }
+			return err
+		}
+		pos = p_ver
+		if ver != run_record_version {
+			rec.destroy()
+			unsafe { free(rec) }
+			cur.destroy()
+			unsafe { free(cur) }
+			return errors.new_literal(err_corrupt_journal, .corrupt, 'unsupported run record version')
+		}
+		rec_type := data[pos]
+		pos++
+		if rec_type == run_rec_header {
+			if saw_header {
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'duplicate run header record')
+			}
+			t_id, p_tid := read_str_lp(data, pos) or {
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_tid
+			r_id, p_rid := read_str_lp(data, pos) or {
+				free_str(t_id)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_rid
+			if pos != data.len {
+				free_str(t_id)
+				free_str(r_id)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'trailing bytes in run header')
+			}
+			if t_id != run_id.tenant_id || r_id != run_id.id {
+				free_str(t_id)
+				free_str(r_id)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_tenant_mismatch, .conflict, 'run_id or tenant_id mismatch in journal')
+			}
+			free_str(t_id)
+			free_str(r_id)
+			saw_header = true
+			rec.destroy()
+			unsafe { free(rec) }
+		} else if rec_type == run_rec_step {
+			if !saw_header {
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'step record before run header')
+			}
+			key, p_key := read_str_lp(data, pos) or {
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_key
+			if data.len - pos < 2 {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'truncated step kind/status')
+			}
+			kind_val := data[pos]
+			status_val := data[pos + 1]
+			pos += 2
+			if kind_val > u8(StepKind.final_output) || status_val > u8(StepStatus.replayed)
+				|| kind_val == 0 || status_val == 0 {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid step kind or status')
+			}
+			req_dig, p_rd := read_digest(data, pos) or {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_rd
+			err_code_u, p_ec := read_u64_le(data, pos) or {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_ec
+			tok_used, p_tu := read_u64_le(data, pos) or {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_tu
+			eff_used, p_eu := read_u64_le(data, pos) or {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_eu
+			rec_ns, p_rn := read_u64_le(data, pos) or {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_rn
+			if data.len - pos < 2 {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'truncated provenance enums')
+			}
+			prov_origin := data[pos]
+			prov_class := data[pos + 1]
+			pos += 2
+			if prov_origin > u8(ai.TrustOrigin.synthetic_simulation)
+				|| prov_class > u8(ai.DataClass.secret) || prov_origin == 0 || prov_class == 0 {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid provenance enum in journal')
+			}
+			prov_src, p_ps := read_str_lp(data, pos) or {
+				free_str(key)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_ps
+			prov_ten, p_pt := read_str_lp(data, pos) or {
+				free_str(key)
+				free_str(prov_src)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_pt
+			prov_dig, p_pd := read_digest(data, pos) or {
+				free_str(key)
+				free_str(prov_src)
+				free_str(prov_ten)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_pd
+			payload, p_pl := read_bytes_lp(data, pos) or {
+				free_str(key)
+				free_str(prov_src)
+				free_str(prov_ten)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return err
+			}
+			pos = p_pl
+			if pos != data.len {
+				free_str(key)
+				free_str(prov_src)
+				free_str(prov_ten)
+				free_bytes(payload)
+				rec.destroy()
+				unsafe { free(rec) }
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'trailing bytes in step record')
+			}
+			rec.destroy()
+			unsafe { free(rec) }
+
+			step_kind := unsafe { StepKind(kind_val) }
+			step_status := unsafe { StepStatus(status_val) }
+			err_code := int(i64(err_code_u))
+			mut existing_idx := -1
+			for i in 0 .. steps.len {
+				if steps[i].idempotency_key == key {
+					existing_idx = i
+					break
+				}
+			}
+			if existing_idx >= 0 {
+				if steps[existing_idx].status == .uncertain
+					&& (step_status == .succeeded || step_status == .failed) {
+					ledger.reconcile(key, to_receipt_status(step_status), 1, err_code, payload) or {
+						free_str(key)
+						free_str(prov_src)
+						free_str(prov_ten)
+						free_bytes(payload)
+						errors.destroy_error(err)
+						cur.destroy()
+						unsafe { free(cur) }
+						return errors.new_literal(err_corrupt_journal, .corrupt, 'ledger reconcile failed during replay')
+					}
+					free_bytes(steps[existing_idx].payload)
+					steps[existing_idx].payload = payload
+					steps[existing_idx].status = step_status
+					steps[existing_idx].error_code = err_code
+					steps[existing_idx].recorded_at_ns = rec_ns
+					free_str(key)
+					free_str(prov_src)
+					free_str(prov_ten)
+				} else {
+					free_str(key)
+					free_str(prov_src)
+					free_str(prov_ten)
+					free_bytes(payload)
+					cur.destroy()
+					unsafe { free(cur) }
+					return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid duplicate step record during replay')
+				}
+			} else {
+				if tok_used > 0 {
+					tok_ok := token_quota.try_acquire(tok_used) or {
+						free_str(key)
+						free_str(prov_src)
+						free_str(prov_ten)
+						free_bytes(payload)
+						errors.destroy_error(err)
+						cur.destroy()
+						unsafe { free(cur) }
+						return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'token budget exceeded during replay')
+					}
+					if !tok_ok {
+						free_str(key)
+						free_str(prov_src)
+						free_str(prov_ten)
+						free_bytes(payload)
+						cur.destroy()
+						unsafe { free(cur) }
+						return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'token budget exceeded during replay')
+					}
+				}
+				if eff_used > 0 {
+					eff_ok := effect_quota.try_acquire(eff_used) or {
+						free_str(key)
+						free_str(prov_src)
+						free_str(prov_ten)
+						free_bytes(payload)
+						errors.destroy_error(err)
+						cur.destroy()
+						unsafe { free(cur) }
+						return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'effect budget exceeded during replay')
+					}
+					if !eff_ok {
+						free_str(key)
+						free_str(prov_src)
+						free_str(prov_ten)
+						free_bytes(payload)
+						cur.destroy()
+						unsafe { free(cur) }
+						return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'effect budget exceeded during replay')
+					}
+				}
+				ledger.record(state.ReceiptSpec{
+					idempotency_key: key
+					effect_id:       u64(steps.len + 1)
+					attempt:         1
+					status:          to_receipt_status(step_status)
+					error_code:      err_code
+					result_payload:  payload
+				}) or {
+					free_str(key)
+					free_str(prov_src)
+					free_str(prov_ten)
+					free_bytes(payload)
+					errors.destroy_error(err)
+					cur.destroy()
+					unsafe { free(cur) }
+					return errors.new_literal(err_corrupt_journal, .corrupt, 'ledger record failed during replay')
+				}
+				st := StoredStep{
+					step_seq:        rec_seq
+					idempotency_key: key
+					kind:            step_kind
+					status:          step_status
+					request_digest:  req_dig
+					payload:         payload
+					error_code:      err_code
+					provenance:      ai.ProvenanceTag{
+						origin:         unsafe { ai.TrustOrigin(prov_origin) }
+						data_class:     unsafe { ai.DataClass(prov_class) }
+						source_id:      prov_src
+						tenant_id:      prov_ten
+						content_digest: prov_dig
+					}
+					tokens_used:     tok_used
+					effects_used:    eff_used
+					recorded_at_ns:  rec_ns
+				}
+				if steps.len < steps.cap {
+					steps << st
+				} else {
+					new_cap := steps.cap * 2
+					mut next := []StoredStep{len: steps.len + 1, cap: new_cap}
+					for i in 0 .. steps.len {
+						next[i] = steps[i]
+					}
+					next[steps.len] = st
+					unsafe {
+						steps.free()
+					}
+					steps = unsafe { next }
+				}
+			}
+		} else {
+			rec.destroy()
+			unsafe { free(rec) }
+			cur.destroy()
+			unsafe { free(cur) }
+			return errors.new_literal(err_corrupt_journal, .corrupt, 'unknown run record type')
+		}
+	}
+	cur.destroy()
+	unsafe { free(cur) }
+	return saw_header
+}
+
+fn open_or_resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig, require_existing bool) !RunSession {
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	run_id.validate()!
+	cfg.validate()!
+	jrn_val := journal.open_file(cfg.journal_path, cfg.journal_cfg) or {
+		return map_journal_err(err)
+	}
+	mut jrn := unsafe { &journal.Journal(malloc(int(sizeof(journal.Journal)))) }
+	unsafe {
+		*jrn = jrn_val
+	}
+	ledger_val := state.new_receipt_ledger(cfg.receipt_cfg) or {
+		jrn.destroy()
+		unsafe { free(jrn) }
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize receipt ledger')
+	}
+	mut ledger := unsafe { &state.ReceiptLedger(malloc(int(sizeof(state.ReceiptLedger)))) }
+	unsafe {
+		*ledger = ledger_val
+	}
+	tok_val := resources.new_quota(cfg.global_token_budget) or {
+		jrn.destroy()
+		unsafe { free(jrn) }
+		ledger.destroy()
+		unsafe { free(ledger) }
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize token quota')
+	}
+	mut token_quota := unsafe { &resources.Quota(malloc(int(sizeof(resources.Quota)))) }
+	unsafe {
+		*token_quota = tok_val
+	}
+	eff_val := resources.new_quota(cfg.global_effect_budget) or {
+		jrn.destroy()
+		unsafe { free(jrn) }
+		ledger.destroy()
+		unsafe { free(ledger) }
+		unsafe { free(token_quota) }
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize effect quota')
+	}
+	mut effect_quota := unsafe { &resources.Quota(malloc(int(sizeof(resources.Quota)))) }
+	unsafe {
+		*effect_quota = eff_val
+	}
+	mut steps := []StoredStep{cap: 16}
+
+	saw_header := replay_journal_records(ctx, run_id, mut *jrn, mut *ledger, mut *token_quota,
+		mut *effect_quota, mut steps) or {
+		jrn.destroy()
+		unsafe { free(jrn) }
+		ledger.destroy()
+		unsafe { free(ledger) }
+		unsafe { free(token_quota) }
+		unsafe { free(effect_quota) }
+		for st in steps {
+			free_stored_step(st)
+		}
+		unsafe {
+			if steps.cap > 0 {
+				steps.free()
+			}
+		}
+		return err
+	}
+
+	if !saw_header {
+		if require_existing {
+			jrn.destroy()
+			unsafe { free(jrn) }
+			ledger.destroy()
+			unsafe { free(ledger) }
+			unsafe { free(token_quota) }
+			unsafe { free(effect_quota) }
+			for st in steps {
+				free_stored_step(st)
+			}
+			unsafe {
+				if steps.cap > 0 {
+					steps.free()
+				}
+			}
+			return errors.new_literal(err_not_found, .not_found, 'cannot resume empty or uninitialized run journal')
+		}
+		hdr_bytes := encode_run_header(run_id)
+		_ = jrn.append(hdr_bytes) or {
+			free_bytes(hdr_bytes)
+			jrn.destroy()
+			unsafe { free(jrn) }
+			ledger.destroy()
+			unsafe { free(ledger) }
+			unsafe { free(token_quota) }
+			unsafe { free(effect_quota) }
+			for st in steps {
+				free_stored_step(st)
+			}
+			unsafe {
+				if steps.cap > 0 {
+					steps.free()
+				}
+			}
+			return map_journal_err(err)
+		}
+		free_bytes(hdr_bytes)
+	}
+
+	owned_cfg := RunStoreConfig{
+		...cfg
+		journal_path: clone_str(cfg.journal_path)
+	}
+	jrn_out := unsafe { *jrn }
+	ledger_out := unsafe { *ledger }
+	tok_out := unsafe { *token_quota }
+	eff_out := unsafe { *effect_quota }
+	unsafe {
+		free(jrn)
+		free(ledger)
+		free(token_quota)
+		free(effect_quota)
+	}
+	return RunSession{
+		initialized:  true
+		closed:       false
+		run_id:       RunId{
+			tenant_id: clone_str(run_id.tenant_id)
+			id:        clone_str(run_id.id)
+		}
+		cfg:          owned_cfg
+		jrn:          jrn_out
+		ledger:       ledger_out
+		token_quota:  tok_out
+		effect_quota: eff_out
+		steps:        steps
+	}
 }
 
 // open_run creates or opens a durable RunSession for run_id backed by storage.journal.
 pub fn open_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig) !RunSession {
-	_ = ctx
-	_ = run_id
-	_ = cfg
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return open_or_resume_run(ctx, run_id, cfg, false)
 }
 
 // resume_run reopens an existing durable RunSession, recovering recorded steps and budgets without re-executing effects.
 pub fn resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig) !RunSession {
-	_ = ctx
-	_ = run_id
-	_ = cfg
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return open_or_resume_run(ctx, run_id, cfg, true)
 }
 
 // is_valid reports whether RunSession is initialized and open.
@@ -218,65 +1041,382 @@ pub fn (s &RunSession) effects_used() u64 {
 
 // lookup_recorded returns a borrowed RecordedResultView if idempotency_key was already recorded.
 pub fn (s &RunSession) lookup_recorded(idempotency_key string) ?RecordedResultView {
-	_ = s
-	_ = idempotency_key
+	if !s.is_valid() || idempotency_key == '' {
+		return none
+	}
+	for st in s.steps {
+		if st.idempotency_key == idempotency_key {
+			return RecordedResultView{
+				step_seq:        st.step_seq
+				idempotency_key: st.idempotency_key
+				kind:            st.kind
+				status:          st.status
+				request_digest:  st.request_digest
+				payload:         st.payload
+				error_code:      st.error_code
+				provenance:      st.provenance
+				tokens_used:     st.tokens_used
+				effects_used:    st.effects_used
+				recorded_at_ns:  st.recorded_at_ns
+			}
+		}
+	}
 	return none
+}
+
+fn (s &RunSession) check_open() ! {
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'run session is uninitialized')
+	}
+	if s.closed {
+		return errors.new_literal(err_closed, .closed, 'run session is closed')
+	}
+}
+
+fn (mut s RunSession) acquire_budgets(tokens_used u64, effects_used u64) ! {
+	if tokens_used > 0 {
+		tok_ok := s.token_quota.try_acquire(tokens_used) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'global token budget exceeded')
+		}
+		if !tok_ok {
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'global token budget exceeded')
+		}
+	}
+	if effects_used > 0 {
+		eff_ok := s.effect_quota.try_acquire(effects_used) or {
+			if tokens_used > 0 {
+				s.token_quota.release(tokens_used) or {}
+			}
+			errors.destroy_error(err)
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'global effect budget exceeded')
+		}
+		if !eff_ok {
+			if tokens_used > 0 {
+				s.token_quota.release(tokens_used) or {}
+			}
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'global effect budget exceeded')
+		}
+	}
+}
+
+fn (mut s RunSession) release_budgets(tokens_used u64, effects_used u64) {
+	if tokens_used > 0 {
+		s.token_quota.release(tokens_used) or {}
+	}
+	if effects_used > 0 {
+		s.effect_quota.release(effects_used) or {}
+	}
 }
 
 // reserve_step durably persists an .uncertain reservation BEFORE external side-effect dispatch.
 pub fn (mut s RunSession) reserve_step(ctx &bctx.Context, idempotency_key string, kind StepKind, request_digest inspect.Digest, provenance ai.ProvenanceTag, tokens_used u64, effects_used u64) !u64 {
-	_ = s
-	_ = ctx
-	_ = idempotency_key
-	_ = kind
-	_ = request_digest
-	_ = provenance
-	_ = tokens_used
-	_ = effects_used
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	s.check_open()!
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	if !ai.is_safe_id(idempotency_key) || kind == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid reserve_step arguments')
+	}
+	provenance.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid provenance on reserve_step')
+	}
+	if provenance.tenant_id != s.run_id.tenant_id {
+		return errors.new_literal(err_tenant_mismatch, .conflict, 'step provenance tenant_id mismatch')
+	}
+	if idempotency_key.len > s.cfg.receipt_cfg.max_id_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'idempotency_key exceeds receipt max_id_bytes')
+	}
+	for st in s.steps {
+		if st.idempotency_key == idempotency_key {
+			if st.status == .uncertain {
+				return errors.new_literal(err_uncertain_step, .conflict, 'step already reserved as uncertain')
+			}
+			return errors.new_literal(err_duplicate_step, .conflict, 'duplicate idempotency_key')
+		}
+	}
+	if s.ledger.contains(idempotency_key) {
+		return errors.new_literal(err_duplicate_step, .conflict, 'duplicate idempotency_key in receipt ledger')
+	}
+	if s.steps.len >= s.cfg.max_steps || s.ledger.len() >= s.cfg.receipt_cfg.max_entries {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_steps or receipt capacity exceeded')
+	}
+	s.acquire_budgets(tokens_used, effects_used)!
+	ts_ns := s.cfg.clock.now_mono_ns() or {
+		s.release_budgets(tokens_used, effects_used)
+		errors.destroy_error(err)
+		return errors.new_literal(err_io_failed, .unavailable, 'clock read failed')
+	}
+	st := StoredStep{
+		step_seq:        0
+		idempotency_key: clone_str(idempotency_key)
+		kind:            kind
+		status:          .uncertain
+		request_digest:  request_digest
+		payload:         []u8{}
+		error_code:      0
+		provenance:      ai.ProvenanceTag{
+			origin:         provenance.origin
+			data_class:     provenance.data_class
+			source_id:      clone_str(provenance.source_id)
+			tenant_id:      clone_str(provenance.tenant_id)
+			content_digest: provenance.content_digest
+		}
+		tokens_used:     tokens_used
+		effects_used:    effects_used
+		recorded_at_ns:  ts_ns
+	}
+	rec_bytes := encode_step_record(st)
+	defer {
+		free_bytes(rec_bytes)
+	}
+	meta := s.jrn.append(rec_bytes) or {
+		free_stored_step(st)
+		s.release_budgets(tokens_used, effects_used)
+		return map_journal_err(err)
+	}
+	s.jrn.sync() or {
+		free_stored_step(st)
+		s.release_budgets(tokens_used, effects_used)
+		return map_journal_err(err)
+	}
+	s.ledger.record(state.ReceiptSpec{
+		idempotency_key: idempotency_key
+		effect_id:       u64(s.steps.len + 1)
+		attempt:         1
+		status:          .uncertain
+		error_code:      0
+		result_payload:  []u8{}
+	}) or {
+		free_stored_step(st)
+		s.release_budgets(tokens_used, effects_used)
+		errors.destroy_error(err)
+		return errors.new_literal(err_duplicate_step, .conflict, 'receipt ledger record failed')
+	}
+	s.append_stored_step(StoredStep{
+		step_seq:        meta.seq
+		idempotency_key: st.idempotency_key
+		kind:            st.kind
+		status:          st.status
+		request_digest:  st.request_digest
+		payload:         st.payload
+		error_code:      st.error_code
+		provenance:      st.provenance
+		tokens_used:     st.tokens_used
+		effects_used:    st.effects_used
+		recorded_at_ns:  st.recorded_at_ns
+	})
+	return meta.seq
+}
+
+fn (mut s RunSession) resolve_uncertain_step(ctx &bctx.Context, idempotency_key string, status StepStatus, payload []u8, error_code int) ! {
+	s.check_open()!
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	if !ai.is_safe_id(idempotency_key) || (status != .succeeded && status != .failed) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'resolve requires terminal succeeded or failed status')
+	}
+	if idempotency_key.len > s.cfg.receipt_cfg.max_id_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'idempotency_key exceeds receipt max_id_bytes')
+	}
+	if payload.len > s.cfg.max_payload_bytes || payload.len > s.cfg.receipt_cfg.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'step payload exceeds max_payload_bytes')
+	}
+	mut idx := -1
+	for i in 0 .. s.steps.len {
+		if s.steps[i].idempotency_key == idempotency_key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'step idempotency_key not found')
+	}
+	if s.steps[idx].status != .uncertain {
+		return errors.new_literal(err_duplicate_step, .conflict, 'step is already terminal')
+	}
+	ts_ns := s.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_io_failed, .unavailable, 'clock read failed')
+	}
+	owned_payload := clone_bytes(payload)
+	mut ok := false
+	defer {
+		if !ok {
+			free_bytes(owned_payload)
+		}
+	}
+	updated := StoredStep{
+		step_seq:        s.steps[idx].step_seq
+		idempotency_key: s.steps[idx].idempotency_key
+		kind:            s.steps[idx].kind
+		status:          status
+		request_digest:  s.steps[idx].request_digest
+		payload:         owned_payload
+		error_code:      error_code
+		provenance:      s.steps[idx].provenance
+		tokens_used:     s.steps[idx].tokens_used
+		effects_used:    s.steps[idx].effects_used
+		recorded_at_ns:  ts_ns
+	}
+	rec_bytes := encode_step_record(updated)
+	defer {
+		free_bytes(rec_bytes)
+	}
+	_ = s.jrn.append(rec_bytes) or { return map_journal_err(err) }
+	s.ledger.reconcile(idempotency_key, to_receipt_status(status), 1, error_code, owned_payload) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_duplicate_step, .conflict, 'receipt reconcile failed')
+	}
+	free_bytes(s.steps[idx].payload)
+	s.steps[idx].payload = owned_payload
+	s.steps[idx].status = status
+	s.steps[idx].error_code = error_code
+	s.steps[idx].recorded_at_ns = ts_ns
+	ok = true
 }
 
 // finalize_step transitions a previously reserved .uncertain step to terminal .succeeded or .failed.
 pub fn (mut s RunSession) finalize_step(ctx &bctx.Context, idempotency_key string, status StepStatus, payload []u8, error_code int) ! {
-	_ = s
-	_ = ctx
-	_ = idempotency_key
-	_ = status
-	_ = payload
-	_ = error_code
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	s.resolve_uncertain_step(ctx, idempotency_key, status, payload, error_code)!
 }
 
 // reconcile_step resolves a recovered .uncertain step after external verification without automatic redispatch.
 pub fn (mut s RunSession) reconcile_step(ctx &bctx.Context, idempotency_key string, status StepStatus, payload []u8, error_code int) ! {
-	_ = s
-	_ = ctx
-	_ = idempotency_key
-	_ = status
-	_ = payload
-	_ = error_code
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	s.resolve_uncertain_step(ctx, idempotency_key, status, payload, error_code)!
 }
 
 // record_step enforces global budgets, deduplicates by idempotency_key, and appends to journal.
 pub fn (mut s RunSession) record_step(ctx &bctx.Context, input StepInput) !u64 {
-	_ = s
-	_ = ctx
-	_ = input
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	s.check_open()!
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	input.validate()!
+	if input.provenance.tenant_id != s.run_id.tenant_id {
+		return errors.new_literal(err_tenant_mismatch, .conflict, 'step provenance tenant_id mismatch')
+	}
+	if input.idempotency_key.len > s.cfg.receipt_cfg.max_id_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'idempotency_key exceeds receipt max_id_bytes')
+	}
+	for st in s.steps {
+		if st.idempotency_key == input.idempotency_key {
+			if st.status == .uncertain {
+				return errors.new_literal(err_uncertain_step, .conflict, 'uncertain step must be reconciled, not re-recorded')
+			}
+			return errors.new_literal(err_duplicate_step, .conflict, 'duplicate idempotency_key')
+		}
+	}
+	if s.ledger.contains(input.idempotency_key) {
+		return errors.new_literal(err_duplicate_step, .conflict, 'duplicate idempotency_key in receipt ledger')
+	}
+	if s.steps.len >= s.cfg.max_steps || s.ledger.len() >= s.cfg.receipt_cfg.max_entries
+		|| input.payload.len > s.cfg.max_payload_bytes
+		|| input.payload.len > s.cfg.receipt_cfg.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'step count or payload limit exceeded')
+	}
+	s.acquire_budgets(input.tokens_used, input.effects_used)!
+	ts_ns := s.cfg.clock.now_mono_ns() or {
+		s.release_budgets(input.tokens_used, input.effects_used)
+		errors.destroy_error(err)
+		return errors.new_literal(err_io_failed, .unavailable, 'clock read failed')
+	}
+	st := StoredStep{
+		step_seq:        0
+		idempotency_key: clone_str(input.idempotency_key)
+		kind:            input.kind
+		status:          input.status
+		request_digest:  input.request_digest
+		payload:         clone_bytes(input.payload)
+		error_code:      input.error_code
+		provenance:      ai.ProvenanceTag{
+			origin:         input.provenance.origin
+			data_class:     input.provenance.data_class
+			source_id:      clone_str(input.provenance.source_id)
+			tenant_id:      clone_str(input.provenance.tenant_id)
+			content_digest: input.provenance.content_digest
+		}
+		tokens_used:     input.tokens_used
+		effects_used:    input.effects_used
+		recorded_at_ns:  ts_ns
+	}
+	rec_bytes := encode_step_record(st)
+	defer {
+		free_bytes(rec_bytes)
+	}
+	meta := s.jrn.append(rec_bytes) or {
+		free_stored_step(st)
+		s.release_budgets(input.tokens_used, input.effects_used)
+		return map_journal_err(err)
+	}
+	s.ledger.record(state.ReceiptSpec{
+		idempotency_key: input.idempotency_key
+		effect_id:       u64(s.steps.len + 1)
+		attempt:         1
+		status:          to_receipt_status(input.status)
+		error_code:      input.error_code
+		result_payload:  input.payload
+	}) or {
+		free_stored_step(st)
+		s.release_budgets(input.tokens_used, input.effects_used)
+		errors.destroy_error(err)
+		return errors.new_literal(err_duplicate_step, .conflict, 'receipt ledger record failed')
+	}
+	s.append_stored_step(StoredStep{
+		step_seq:        meta.seq
+		idempotency_key: st.idempotency_key
+		kind:            st.kind
+		status:          st.status
+		request_digest:  st.request_digest
+		payload:         st.payload
+		error_code:      st.error_code
+		provenance:      st.provenance
+		tokens_used:     st.tokens_used
+		effects_used:    st.effects_used
+		recorded_at_ns:  st.recorded_at_ns
+	})
+	return meta.seq
 }
 
 // checkpoint persists a durable snapshot marker and returns the current RunCheckpoint.
 pub fn (mut s RunSession) checkpoint(ctx &bctx.Context) !RunCheckpoint {
-	_ = s
-	_ = ctx
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	s.check_open()!
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	mut buf := []u8{cap: 64 + s.steps.len * 32}
+	defer {
+		free_bytes(buf)
+	}
+	append_str_lp(mut buf, s.run_id.tenant_id)
+	append_str_lp(mut buf, s.run_id.id)
+	append_u32_le(mut buf, u32(s.steps.len))
+	for st in s.steps {
+		append_u64_le(mut buf, st.step_seq)
+		append_str_lp(mut buf, st.idempotency_key)
+		buf << u8(st.kind)
+		buf << u8(st.status)
+		append_u64_le(mut buf, st.tokens_used)
+		append_u64_le(mut buf, st.effects_used)
+	}
+	state_digest := ai.digest_bytes(buf)
+	mut snap := s.jrn.snapshot(buf) or { return map_journal_err(err) }
+	snap.destroy()
+	last_seq := if s.steps.len > 0 { s.steps[s.steps.len - 1].step_seq } else { u64(0) }
+	return RunCheckpoint{
+		run_id:        s.run_id
+		last_seq:      last_seq
+		total_tokens:  s.token_quota.used()
+		total_effects: s.effect_quota.used()
+		state_digest:  state_digest
+		initialized:   true
+	}
 }
 
 // close flushes and closes the underlying journal cleanly.
 pub fn (mut s RunSession) close() ! {
-	_ = s
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'run session is uninitialized')
+	}
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.jrn.close() or { return map_journal_err(err) }
 }
 
 // destroy releases RunSession journal, receipt ledger, and step buffers idempotently under -gc none.
@@ -288,5 +1428,18 @@ pub fn (mut s RunSession) destroy() {
 	s.closed = true
 	s.jrn.destroy()
 	s.ledger.destroy()
+	for st in s.steps {
+		free_stored_step(st)
+	}
+	unsafe {
+		if s.steps.cap > 0 {
+			s.steps.free()
+		}
+	}
 	s.steps = []StoredStep{}
+	free_str(s.run_id.tenant_id)
+	free_str(s.run_id.id)
+	free_str(s.cfg.journal_path)
+	s.run_id = RunId{}
+	s.cfg = RunStoreConfig{}
 }

@@ -10,6 +10,7 @@ import ai.multimodal
 import base.context as bctx
 import base.errors
 import inspect
+import math
 import tensor
 
 // Local stable error codes for module ai.vla (152000..152099).
@@ -75,8 +76,38 @@ pub fn is_offline_evaluation_only() bool {
 
 // validate verifies ObservationBatch model_ref, frame_shape, aligned lengths, instruction, and dataset digest.
 pub fn (b ObservationBatch) validate() ! {
-	_ = b
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !ai.is_safe_id(b.batch_id) || !b.model_ref.is_valid()
+		|| b.frames == unsafe { nil } || !b.frames.is_valid() || !b.dataset_digest.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid observation batch configuration')
+	}
+	b.instruction.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'observation batch instruction must carry valid untrusted provenance')
+	}
+	if b.world_contexts.len == 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'observation batch must contain at least one world context')
+	}
+	if b.timestamps_ns.len != b.world_contexts.len
+		|| b.frames.batch_size() != b.world_contexts.len {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'observation batch frame, timestamp, and world_context counts must match')
+	}
+	for i := 0; i < b.world_contexts.len; i++ {
+		b.world_contexts[i].validate() or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == embodied.err_nan_or_inf {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value in world context')
+			}
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid world context in observation batch')
+		}
+		ts := b.frames.timestamp_at(i) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .invalid_input, 'missing frame timestamp in observation batch')
+		}
+		if ts != b.timestamps_ns[i] {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'observation batch timestamp mismatch')
+		}
+	}
 }
 
 // len returns the number of observation samples in ObservationBatch.
@@ -86,19 +117,89 @@ pub fn (b ObservationBatch) len() int {
 
 // validate checks VlaProviderRef function pointer and provider identity.
 pub fn (p VlaProviderRef) validate() ! {
-	_ = p
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if p.self == unsafe { nil } || p.infer_fn == unsafe { nil }
+		|| !ai.is_safe_id(p.provider_id) || !ai.is_safe_id(p.version) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid vla provider ref')
+	}
 }
 
 // evaluate_offline scores VLA proposals against ground_truth, trusted eval_now_ns/obs_limits, and envelope without physical actuation.
 pub fn evaluate_offline(ctx &bctx.Context, batch &ObservationBatch, ground_truth [][]f64, eval_now_ns u64, expected_domain embodied.ClockDomain, obs_limits embodied.ObservationLimits, envelope embodied.SafetyEnvelope, provider VlaProviderRef) !ProposalReport {
-	_ = ctx
-	_ = batch
-	_ = ground_truth
-	_ = eval_now_ns
-	_ = expected_domain
-	_ = obs_limits
-	_ = envelope
-	_ = provider
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	if batch == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'observation batch must not be nil')
+	}
+	batch.validate()!
+	provider.validate()!
+	obs_limits.validate()!
+	envelope.validate()!
+	if ground_truth.len != batch.len() {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'ground_truth length must match batch length')
+	}
+	for i := 0; i < ground_truth.len; i++ {
+		gt := ground_truth[i]
+		if gt.len == 0 || gt.len != batch.world_contexts[i].state_vector.len {
+			return errors.new_literal(err_shape_mismatch, .invalid_input, 'ground_truth sample dimension mismatch')
+		}
+		for v in gt {
+			if !math.is_finite(v) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value in ground_truth')
+			}
+		}
+	}
+
+	batch_view := batch.frames.tensor_view()!
+	mut accepted := 0
+	mut rejected := 0
+	mut sum_l2 := 0.0
+	mut max_l2 := 0.0
+
+	for i := 0; i < batch.len(); i++ {
+		ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+		sample_frame := batch_view.slice_axis(0, i64(i), i64(i + 1), 1)!
+		prop := provider.infer_fn(provider.self, ctx, i, sample_frame, &batch.world_contexts[i],
+			batch.instruction) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'vla provider inference failed')
+		}
+		if prop.target_vector.len != ground_truth[i].len {
+			return errors.new_literal(err_shape_mismatch, .invalid_input, 'proposal target_vector length mismatch')
+		}
+		ev := embodied.evaluate_proposal(&batch.world_contexts[i], &prop, eval_now_ns,
+			expected_domain, obs_limits, envelope)!
+
+		mut sq_sum := 0.0
+		for j := 0; j < ground_truth[i].len; j++ {
+			diff := prop.target_vector[j] - ground_truth[i][j]
+			sq_sum += diff * diff
+		}
+		if !math.is_finite(sq_sum) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite L2 error')
+		}
+		l2 := math.sqrt(sq_sum)
+		if !math.is_finite(l2) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite L2 error')
+		}
+		sum_l2 += l2
+		if l2 > max_l2 {
+			max_l2 = l2
+		}
+		if ev.verdict == .accepted_for_review {
+			accepted++
+		} else {
+			rejected++
+		}
+	}
+
+	return ProposalReport{
+		model_digest:                 batch.model_ref.artifact_digest
+		dataset_digest:               batch.dataset_digest
+		samples_evaluated:            batch.len()
+		accepted_for_review:          accepted
+		rejected_count:               rejected
+		mean_l2_error:                sum_l2 / f64(batch.len())
+		max_l2_error:                 max_l2
+		proposals_untrusted:          true
+		physical_execution_performed: false
+	}
 }

@@ -6,6 +6,7 @@ module embodied
 import ai
 import base.errors
 import inspect
+import math
 
 // Local stable error codes for module ai.embodied (151400..151499).
 pub const err_invalid_config = 151401
@@ -98,35 +99,137 @@ pub fn auto_executes_physical_commands() bool {
 
 // validate verifies ObservationLimits positive ceilings and finite physical bounds.
 pub fn (l ObservationLimits) validate() ! {
-	_ = l
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if l.max_age_ns == 0 || l.max_state_dims <= 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'observation limits max_age_ns and max_state_dims must be positive')
+	}
+	if !math.is_finite(l.max_joint_abs) || l.max_joint_abs <= 0.0
+		|| !math.is_finite(l.max_velocity_abs) || l.max_velocity_abs <= 0.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'observation limits physical bounds must be finite and positive')
+	}
 }
 
 // validate verifies SafetyEnvelope positive finite bounds and confidence in [0, 1].
 pub fn (e SafetyEnvelope) validate() ! {
-	_ = e
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !math.is_finite(e.max_delta_abs) || e.max_delta_abs <= 0.0
+		|| !math.is_finite(e.max_target_abs) || e.max_target_abs <= 0.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'safety envelope bounds must be finite and positive')
+	}
+	if !math.is_finite(e.min_confidence) || e.min_confidence < 0.0 || e.min_confidence > 1.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'safety envelope min_confidence must be in [0, 1]')
+	}
 }
 
 // validate verifies WorldContext identifiers, clock domain, freshness, finite state, and provenance.
 pub fn (c WorldContext) validate() ! {
-	_ = c
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !ai.is_safe_id(c.scene_id) || !ai.is_safe_id(c.tenant_id)
+		|| c.clock_domain == .unset || c.state_vector.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid world context fields')
+	}
+	for v in c.state_vector {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value in world state_vector')
+		}
+	}
+	c.provenance.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid world context provenance')
+	}
+	if c.provenance.tenant_id != c.tenant_id {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'world context tenant_id mismatch')
+	}
 }
 
 // validate verifies ActionProposal identifiers, valid model digest, finite targets, and untrusted origin.
 pub fn (p ActionProposal) validate() ! {
-	_ = p
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !ai.is_safe_id(p.proposal_id) || !p.model_digest.is_valid()
+		|| !ai.is_safe_id(p.action_name) || p.target_vector.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid action proposal fields')
+	}
+	for v in p.target_vector {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value in proposal target_vector')
+		}
+	}
+	if !math.is_finite(p.confidence) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite proposal confidence')
+	}
+	if p.confidence < 0.0 || p.confidence > 1.0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'proposal confidence must be in [0, 1]')
+	}
+	p.provenance.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid action proposal provenance')
+	}
+	if !ai.is_untrusted(p.provenance.origin) {
+		return errors.new_literal(err_untrusted_authority, .conflict, 'action proposal cannot claim trusted origin')
+	}
 }
 
 // evaluate_proposal checks world freshness against trusted now_ns/expected_domain/obs_limits and evaluates proposal against envelope without actuation.
 pub fn evaluate_proposal(world &WorldContext, proposal &ActionProposal, now_ns u64, expected_domain ClockDomain, obs_limits ObservationLimits, envelope SafetyEnvelope) !EvaluationReport {
-	_ = world
-	_ = proposal
-	_ = now_ns
-	_ = expected_domain
-	_ = obs_limits
-	_ = envelope
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	obs_limits.validate()!
+	envelope.validate()!
+	if expected_domain == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'expected_domain must not be unset')
+	}
+	world.validate()!
+	proposal.validate()!
+	if world.clock_domain != expected_domain {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'world clock_domain mismatch')
+	}
+	if world.tenant_id != proposal.provenance.tenant_id {
+		return errors.new_literal(err_untrusted_authority, .conflict, 'cross-tenant action proposal denied')
+	}
+	if world.state_vector.len > obs_limits.max_state_dims
+		|| proposal.target_vector.len != world.state_vector.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'state_vector and target_vector dimensions mismatch or exceed limit')
+	}
+	if now_ns < world.observed_at_ns || (now_ns - world.observed_at_ns) > obs_limits.max_age_ns {
+		return errors.new_literal(err_stale_observation, .invalid_input, 'world observation is stale or has backward timestamp')
+	}
+	for v in world.state_vector {
+		if math.abs(v) > obs_limits.max_joint_abs {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'world state exceeds max_joint_abs')
+		}
+	}
+	mut max_abs_delta := 0.0
+	mut max_abs_target := 0.0
+	for i := 0; i < world.state_vector.len; i++ {
+		delta := math.abs(proposal.target_vector[i] - world.state_vector[i])
+		targ := math.abs(proposal.target_vector[i])
+		if !math.is_finite(delta) || !math.is_finite(targ) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite delta or target')
+		}
+		if delta > max_abs_delta {
+			max_abs_delta = delta
+		}
+		if targ > max_abs_target {
+			max_abs_target = targ
+		}
+	}
+	if max_abs_delta > envelope.max_delta_abs || max_abs_target > envelope.max_target_abs {
+		return EvaluationReport{
+			verdict:                               .rejected_bounds
+			max_abs_delta:                         max_abs_delta
+			within_safety_envelope:                false
+			reason:                                'safety envelope exceeded'
+			requires_external_controller_approval: true
+		}
+	}
+	if proposal.confidence < envelope.min_confidence {
+		return EvaluationReport{
+			verdict:                               .rejected_policy
+			max_abs_delta:                         max_abs_delta
+			within_safety_envelope:                true
+			reason:                                'proposal confidence below minimum'
+			requires_external_controller_approval: true
+		}
+	}
+	return EvaluationReport{
+		verdict:                               .accepted_for_review
+		max_abs_delta:                         max_abs_delta
+		within_safety_envelope:                true
+		reason:                                'within safety envelope; external controller approval required'
+		requires_external_controller_approval: true
+	}
 }

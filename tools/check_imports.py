@@ -213,6 +213,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'base.context',
         'base.errors',
         'base.resources',
+        'inspect',
         'observe',
         'security',
         'security.capabilities',

@@ -4,10 +4,12 @@
 module eval
 
 import ai
+import base.clock
 import base.context as bctx
 import base.errors
 import codec.json
 import inspect
+import math
 
 // Local stable error codes for module ai.eval (151000..151099).
 pub const err_invalid_config = 151001
@@ -252,19 +254,137 @@ pub fn single_trial_is_statistical_proof() bool {
 	return false
 }
 
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
+fn free_str(s string) {
+	if s != '' {
+		unsafe { s.free() }
+	}
+}
+
+fn digests_equal(a inspect.Digest, b inspect.Digest) bool {
+	if !a.is_valid() || !b.is_valid() {
+		return false
+	}
+	ab := a.bytes()
+	bb := b.bytes()
+	for i in 0 .. 32 {
+		if ab[i] != bb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_lower_hex(b u8) bool {
+	return (b >= `0` && b <= `9`) || (b >= `a` && b <= `f`)
+}
+
+fn is_valid_pinned_digest(s string) bool {
+	if s.starts_with('sha256:') {
+		if s.len != 71 {
+			return false
+		}
+		for i in 7 .. 71 {
+			if !is_lower_hex(s[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if s.starts_with('git:') {
+		if s.len != 44 {
+			return false
+		}
+		for i in 4 .. 44 {
+			if !is_lower_hex(s[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+fn append_u32_le(mut buf []u8, v u32) {
+	buf << u8(v & 0xff)
+	buf << u8((v >> 8) & 0xff)
+	buf << u8((v >> 16) & 0xff)
+	buf << u8((v >> 24) & 0xff)
+}
+
+fn append_len_str(mut buf []u8, s string) {
+	append_u32_le(mut buf, u32(s.len))
+	for b in s {
+		buf << b
+	}
+}
+
 // validate checks Example identifiers, input text, and non-unset split.
 pub fn (e Example) validate() ! {
-	_ = e
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if e.unit_id == '' || e.input_text == '' || e.split == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid example')
+	}
 }
 
 // new_dataset constructs an immutable split Dataset rejecting duplicate unit_ids and split mismatches.
 pub fn new_dataset(dataset_id string, version string, split DatasetSplit, examples []Example) !Dataset {
-	_ = dataset_id
-	_ = version
-	_ = split
-	_ = examples
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !ai.is_safe_id(dataset_id) || version == '' || split == .unset || examples.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid dataset arguments')
+	}
+	for i in 0 .. examples.len {
+		examples[i].validate()!
+		if examples[i].split != split {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'example split does not match dataset split')
+		}
+		for j := i + 1; j < examples.len; j++ {
+			if examples[i].unit_id == examples[j].unit_id {
+				return errors.new_literal(err_duplicate_id, .conflict, 'duplicate unit_id in dataset')
+			}
+		}
+	}
+	mut owned_examples := []Example{len: examples.len, cap: examples.len}
+	mut hashes := []inspect.Digest{len: examples.len, cap: examples.len}
+	mut hash_buf := []u8{cap: 256}
+	defer {
+		unsafe {
+			if hash_buf.cap > 0 {
+				hash_buf.free()
+			}
+		}
+	}
+	append_len_str(mut hash_buf, dataset_id)
+	append_len_str(mut hash_buf, version)
+	append_u32_le(mut hash_buf, u32(split))
+	for i in 0 .. examples.len {
+		ex := examples[i]
+		owned_examples[i] = Example{
+			unit_id:       clone_str(ex.unit_id)
+			input_text:    clone_str(ex.input_text)
+			expected_text: clone_str(ex.expected_text)
+			rubric_id:     clone_str(ex.rubric_id)
+			split:         ex.split
+			source_id:     clone_str(ex.source_id)
+		}
+		hashes[i] = ai.digest_str(ex.input_text)
+		append_len_str(mut hash_buf, ex.unit_id)
+		append_len_str(mut hash_buf, ex.input_text)
+		append_len_str(mut hash_buf, ex.expected_text)
+		append_len_str(mut hash_buf, ex.rubric_id)
+		append_len_str(mut hash_buf, ex.source_id)
+	}
+	ds_digest := ai.digest_bytes(hash_buf)
+	return Dataset{
+		dataset_id:  clone_str(dataset_id)
+		version:     clone_str(version)
+		split:       split
+		initialized: true
+		digest_val:  ds_digest
+		examples:    owned_examples
+		item_hashes: hashes
+	}
 }
 
 // is_valid reports whether Dataset is initialized.
@@ -279,9 +399,13 @@ pub fn (d &Dataset) len() int {
 
 // at returns the Example at index, or err_out_of_bounds.
 pub fn (d &Dataset) at(index int) !Example {
-	_ = d
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !d.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'dataset is uninitialized')
+	}
+	if index < 0 || index >= d.examples.len {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'dataset index out of bounds')
+	}
+	return d.examples[index]
 }
 
 // digest returns the deterministic SHA-256 digest of Dataset.
@@ -295,27 +419,67 @@ pub fn (mut d Dataset) destroy() {
 		return
 	}
 	d.initialized = false
-	d.examples = []Example{}
-	d.item_hashes = []inspect.Digest{}
+	free_str(d.dataset_id)
+	free_str(d.version)
+	for ex in d.examples {
+		free_str(ex.unit_id)
+		free_str(ex.input_text)
+		free_str(ex.expected_text)
+		free_str(ex.rubric_id)
+		free_str(ex.source_id)
+	}
+	unsafe {
+		if d.examples.cap > 0 {
+			d.examples.free()
+		}
+		if d.item_hashes.cap > 0 {
+			d.item_hashes.free()
+		}
+	}
+	d = Dataset{}
 }
 
 // check_no_split_leakage fails closed with err_data_leakage if train_ds and eval_ds share unit_id or content.
 pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
-	_ = train_ds
-	_ = eval_ds
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if train_ds == unsafe { nil } || !train_ds.is_valid() || eval_ds == unsafe { nil }
+		|| !eval_ds.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'datasets must be initialized')
+	}
+	if train_ds.split != .train || eval_ds.split == .train {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'split leakage check requires train vs non-train dataset')
+	}
+	for i in 0 .. train_ds.examples.len {
+		for j in 0 .. eval_ds.examples.len {
+			if train_ds.examples[i].unit_id == eval_ds.examples[j].unit_id {
+				return errors.new_literal(err_data_leakage, .conflict, 'train/eval unit_id leakage detected')
+			}
+			if digests_equal(train_ds.item_hashes[i], eval_ds.item_hashes[j]) {
+				return errors.new_literal(err_data_leakage, .conflict, 'train/eval content leakage detected')
+			}
+		}
+	}
 }
 
 // validate checks ScorerRef function pointer, identifiers, metric, and judge_kind.
 pub fn (s ScorerRef) validate() ! {
-	_ = s
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if s.score_fn == unsafe { nil } || !ai.is_safe_id(s.scorer_id) || s.version == ''
+		|| s.metric == .unset || s.judge_kind == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid scorer reference')
+	}
 }
 
 // validate checks RegressionPolicy thresholds, finite confidence_z, alpha in (0, 1), and min_samples.
 pub fn (p RegressionPolicy) validate() ! {
-	_ = p
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !math.is_finite(p.min_pass_rate) || !math.is_finite(p.baseline_pass_rate)
+		|| !math.is_finite(p.max_regression_delta) || !math.is_finite(p.confidence_z)
+		|| !math.is_finite(p.alpha) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'regression policy floats must be finite')
+	}
+	if p.min_pass_rate < 0.0 || p.min_pass_rate > 1.0 || p.baseline_pass_rate < 0.0
+		|| p.baseline_pass_rate > 1.0 || p.max_regression_delta < 0.0 || p.confidence_z <= 0.0
+		|| p.min_samples <= 0 || p.alpha <= 0.0 || p.alpha >= 1.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid regression policy bounds')
+	}
 }
 
 // trace_count returns the number of redacted TraceRecords in EvalReport.
@@ -325,9 +489,13 @@ pub fn (r &EvalReport) trace_count() int {
 
 // trace_at returns the TraceRecord at index, or err_out_of_bounds.
 pub fn (r &EvalReport) trace_at(index int) !TraceRecord {
-	_ = r
-	_ = index
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'eval report is uninitialized')
+	}
+	if index < 0 || index >= r.traces.len {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'trace index out of bounds')
+	}
+	return r.traces[index]
 }
 
 // destroy releases EvalReport trace storage idempotently under -gc none.
@@ -336,18 +504,120 @@ pub fn (mut r EvalReport) destroy() {
 		return
 	}
 	r.initialized = false
-	r.traces = []TraceRecord{}
+	free_str(r.dataset_id)
+	for tr in r.traces {
+		free_str(tr.unit_id)
+		free_str(tr.scorer_id)
+	}
+	unsafe {
+		if r.traces.cap > 0 {
+			r.traces.free()
+		}
+	}
+	r = EvalReport{}
 }
 
 // run_suite evaluates model outputs against ds using an independent ScorerRef and RegressionPolicy.
 pub fn run_suite(ctx &bctx.Context, ds &Dataset, outputs []string, scorer ScorerRef, policy RegressionPolicy, redaction errors.RedactionPolicy) !EvalReport {
-	_ = ctx
-	_ = ds
-	_ = outputs
-	_ = scorer
-	_ = policy
-	_ = redaction
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	if ds == unsafe { nil } || !ds.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'dataset is uninitialized')
+	}
+	scorer.validate()!
+	policy.validate()!
+	redaction.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid redaction policy')
+	}
+	if outputs.len != ds.len() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'outputs length must match dataset length')
+	}
+	n_items := ds.len()
+	mut traces := []TraceRecord{len: n_items, cap: n_items}
+	mut ok := false
+	defer {
+		if !ok {
+			for tr in traces {
+				free_str(tr.unit_id)
+				free_str(tr.scorer_id)
+			}
+			unsafe {
+				if traces.cap > 0 {
+					traces.free()
+				}
+			}
+		}
+	}
+	mut passed := 0
+	mut failed := 0
+	mut unobservable := 0
+	mut total_cost := u64(0)
+	for i in 0 .. n_items {
+		ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+		ex := ds.examples[i]
+		out := scorer.score_fn(scorer.self, ctx, ex, outputs[i])!
+		if out.outcome == .unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'scorer returned unset outcome')
+		}
+		if !math.is_finite(out.score) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'scorer returned non-finite score')
+		}
+		match out.outcome {
+			.pass_zero { passed++ }
+			.fail_one { failed++ }
+			.unobservable { unobservable++ }
+			.unset {}
+		}
+		total_cost += out.token_cost
+		traces[i] = TraceRecord{
+			unit_id:          clone_str(ex.unit_id)
+			outcome:          out.outcome
+			score:            out.score
+			token_cost:       out.token_cost
+			scorer_id:        clone_str(scorer.scorer_id)
+			secrets_redacted: true
+		}
+	}
+	observable := passed + failed
+	pass_rate := if observable > 0 { f64(passed) / f64(observable) } else { 0.0 }
+	mut ci_low := 0.0
+	mut ci_high := 1.0
+	if observable > 0 {
+		n := f64(observable)
+		z := policy.confidence_z
+		z2 := z * z
+		denom := 1.0 + z2 / n
+		center := (pass_rate + z2 / (2.0 * n)) / denom
+		half := (z * math.sqrt((pass_rate * (1.0 - pass_rate) + z2 / (4.0 * n)) / n)) / denom
+		ci_low = math.max(0.0, center - half)
+		ci_high = math.min(1.0, center + half)
+	}
+	mean_cost := if n_items > 0 { f64(total_cost) / f64(n_items) } else { 0.0 }
+	verdict := if observable < policy.min_samples {
+		RegressionVerdict.inconclusive_sample_size
+	} else if pass_rate < policy.min_pass_rate
+		|| (policy.baseline_pass_rate - pass_rate) > policy.max_regression_delta {
+		RegressionVerdict.regressed
+	} else {
+		RegressionVerdict.passed
+	}
+	ok = true
+	return EvalReport{
+		dataset_id:   clone_str(ds.dataset_id)
+		split:        ds.split
+		judge_kind:   scorer.judge_kind
+		total:        n_items
+		passed:       passed
+		failed:       failed
+		unobservable: unobservable
+		pass_rate:    pass_rate
+		ci_low:       ci_low
+		ci_high:      ci_high
+		mean_cost:    mean_cost
+		verdict:      verdict
+		initialized:  true
+		traces:       traces
+	}
 }
 
 // int_seed constructs a validated integer RiskweirSeed (including explicit 0).
@@ -368,58 +638,322 @@ pub fn str_seed(value string) RiskweirSeed {
 
 // validate checks that RiskweirSeed is explicitly present (.int_seed or non-empty .str_seed).
 pub fn (s RiskweirSeed) validate() ! {
-	_ = s
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	match s.kind {
+		.unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'riskweir seed must not be unset')
+		}
+		.int_seed {}
+		.str_seed {
+			if s.str_val == '' {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'riskweir string seed must not be empty')
+			}
+		}
+	}
 }
 
 // build_generation_config_json encodes a canonical JSON object pinning quantization, temperature, and max_tokens.
 pub fn build_generation_config_json(quant ai.QuantizationKind, temperature f64, max_tokens int, limits json.JsonLimits) ![]u8 {
-	_ = quant
-	_ = temperature
-	_ = max_tokens
-	_ = limits
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if quant == .unset || !math.is_finite(temperature) || temperature < 0.0 || max_tokens <= 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid generation config parameters')
+	}
+	limits.validate()!
+	mut enc := json.new_encoder(256, limits, .minimal)!
+	defer {
+		enc.destroy()
+	}
+	enc.begin_object()!
+	enc.write_key('max_tokens')!
+	enc.write_i64(i64(max_tokens))!
+	enc.write_key('quantization')!
+	enc.write_string(ai.quantization_name(quant))!
+	enc.write_key('temperature')!
+	enc.write_f64(temperature)!
+	enc.end_object()!
+	enc.finish()!
+	view := enc.bytes_view()
+	mut out := []u8{len: view.len, cap: view.len}
+	for i in 0 .. view.len {
+		out[i] = view[i]
+	}
+	return out
 }
 
 // validate checks all 12 RiskweirLineage fields, immutable sha256:/git: digests, and valid JSON object generation_config_json.
 pub fn (l RiskweirLineage) validate() ! {
-	_ = l
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if l.model_id == '' || l.model_digest == '' || l.prompt_id == '' || l.prompt_digest == ''
+		|| l.dataset_id == '' || l.dataset_digest == '' || l.split == '' || l.runner_id == ''
+		|| l.runner_version == '' || l.scorer_id == '' || l.scorer_digest == ''
+		|| l.generation_config_json.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'riskweir lineage fields must all be non-empty')
+	}
+	if !is_valid_pinned_digest(l.model_digest) || !is_valid_pinned_digest(l.prompt_digest)
+		|| !is_valid_pinned_digest(l.dataset_digest) || !is_valid_pinned_digest(l.scorer_digest) {
+		return errors.new_literal(err_invalid_digest, .invalid_input, 'riskweir digest must be sha256:<64 hex> or git:<40 hex>')
+	}
+	lim := json.JsonLimits{
+		max_bytes:        u64(l.generation_config_json.len) + 64
+		max_depth:        32
+		max_tokens:       4096
+		max_string_bytes: 65536
+		max_members:      512
+	}
+	mut doc := json.parse(l.generation_config_json, lim, .reject) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'generation_config_json must be valid JSON')
+	}
+	defer {
+		doc.destroy()
+	}
+	root := doc.root() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'generation_config_json root missing')
+	}
+	if root.kind() != .object_val {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'generation_config_json must be a JSON object')
+	}
 }
 
 // validate checks RiskweirAttestation status, sampling_plan_id, and attested_by rules.
 pub fn (a RiskweirAttestation) validate() ! {
-	_ = a
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if a.status == .unset || a.sampling_plan_id == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'riskweir attestation status and sampling_plan_id required')
+	}
+	if a.status == .attested_iid && a.attested_by == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'attested_iid requires non-empty attested_by')
+	}
 }
 
 // validate checks RiskweirTrial identifiers, outcome/unobservable_reason pairing, and UTC RFC3339 Z timestamp.
 pub fn (t RiskweirTrial) validate() ! {
-	_ = t
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if t.attempt_id == '' || t.unit_id == '' || t.outcome == .unset {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'riskweir trial requires attempt_id, unit_id, and outcome')
+	}
+	t.seed.validate()!
+	is_unobs := t.outcome == .unobservable
+	has_reason := t.unobservable_reason != ''
+	if is_unobs != has_reason {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'unobservable_reason must be set iff outcome is unobservable')
+	}
+	if t.recorded_at_utc == '' || !t.recorded_at_utc.ends_with('Z') {
+		return errors.new_literal(err_invalid_timestamp, .invalid_input, 'recorded_at_utc must be UTC RFC3339 ending with Z')
+	}
+	_ = clock.parse(t.recorded_at_utc) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_timestamp, .invalid_input, 'invalid UTC RFC3339 timestamp')
+	}
 }
 
 // validate checks RiskweirPolicyMeta preregistered bounds: 0 < alternative_q < null_threshold < 1 and 0 < alpha < 1.
 pub fn (p RiskweirPolicyMeta) validate() ! {
-	_ = p
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if p.family_id == '' || p.rule_id != 'bernoulli_lr_v1' {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid riskweir policy family_id or rule_id')
+	}
+	if !math.is_finite(p.alternative_q) || !math.is_finite(p.null_threshold)
+		|| !math.is_finite(p.alpha) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'riskweir policy parameters must be finite')
+	}
+	if !(0.0 < p.alternative_q && p.alternative_q < p.null_threshold && p.null_threshold < 1.0) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'riskweir policy requires 0 < alternative_q < null_threshold < 1')
+	}
+	if !(0.0 < p.alpha && p.alpha < 1.0) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'riskweir policy requires 0 < alpha < 1')
+	}
+	if p.has_max_trials && p.max_trials <= 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'riskweir policy max_trials must be > 0')
+	}
+}
+
+fn attestation_status_name(s RiskweirAttestationStatus) string {
+	return match s {
+		.attested_iid { 'attested_iid' }
+		.unattested { 'unattested' }
+		.correlated { 'correlated' }
+		.mixed { 'mixed' }
+		.unset { 'unset' }
+	}
+}
+
+fn encode_riskweir_row_into(t RiskweirTrial, attest RiskweirAttestation, lin_view []u8, gen_buf []u8, gen_len int, limits json.JsonLimits, mut out []u8) ! {
+	row_str_bytes := t.attempt_id.len + t.cluster_id.len + t.recorded_at_utc.len + t.seed.str_val.len +
+		t.unit_id.len + t.unobservable_reason.len + attest.attested_by.len +
+		attest.sampling_plan_id.len
+	row_cap := row_str_bytes * 6 + 512
+	mut row_enc := json.new_encoder(row_cap, limits, .minimal)!
+	defer {
+		row_enc.destroy()
+	}
+	row_enc.begin_object()!
+	row_enc.write_key('attempt_id')!
+	row_enc.write_string(t.attempt_id)!
+	row_enc.write_key('cluster_id')!
+	if t.cluster_id == '' {
+		row_enc.write_null()!
+	} else {
+		row_enc.write_string(t.cluster_id)!
+	}
+	row_enc.write_key('outcome')!
+	match t.outcome {
+		.pass_zero { row_enc.write_i64(0)! }
+		.fail_one { row_enc.write_i64(1)! }
+		.unobservable { row_enc.write_null()! }
+		.unset {}
+	}
+	row_enc.write_key('protocol_attestation')!
+	row_enc.begin_object()!
+	row_enc.write_key('attested_by')!
+	if attest.attested_by == '' {
+		row_enc.write_null()!
+	} else {
+		row_enc.write_string(attest.attested_by)!
+	}
+	row_enc.write_key('sampling_plan_id')!
+	row_enc.write_string(attest.sampling_plan_id)!
+	row_enc.write_key('status')!
+	row_enc.write_string(attestation_status_name(attest.status))!
+	row_enc.end_object()!
+	row_enc.write_key('recorded_at')!
+	row_enc.write_string(t.recorded_at_utc)!
+	row_enc.write_key('seed')!
+	if t.seed.kind == .int_seed {
+		row_enc.write_i64(t.seed.int_val)!
+	} else {
+		row_enc.write_string(t.seed.str_val)!
+	}
+	row_enc.write_key('source_adapter')!
+	row_enc.write_string('neutral')!
+	row_enc.write_key('unit_id')!
+	row_enc.write_string(t.unit_id)!
+	row_enc.write_key('unobservable_reason')!
+	if t.unobservable_reason == '' {
+		row_enc.write_null()!
+	} else {
+		row_enc.write_string(t.unobservable_reason)!
+	}
+	row_enc.write_key('lineage')!
+	row_enc.write_i64(0)!
+	row_enc.end_object()!
+	row_enc.finish()!
+	rv := row_enc.bytes_view()
+	// rv ends with ',"lineage":0}' (replace trailing '0}' with spliced lineage object + '}').
+	for i in 0 .. rv.len - 2 {
+		out << rv[i]
+	}
+	for i in 0 .. lin_view.len - 2 {
+		out << lin_view[i]
+	}
+	for i in 0 .. gen_len {
+		out << gen_buf[i]
+	}
+	out << `}`
+	out << `}`
+	out << `\n`
+}
+
+fn encode_riskweir_jsonl_bytes(trials []RiskweirTrial, lineage RiskweirLineage, attest RiskweirAttestation, limits json.JsonLimits) ![]u8 {
+	lineage.validate()!
+	attest.validate()!
+	limits.validate()!
+	if trials.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'trials must not be empty')
+	}
+	for i in 0 .. trials.len {
+		trials[i].validate()!
+		for j := i + 1; j < trials.len; j++ {
+			if trials[i].unit_id == trials[j].unit_id || trials[i].attempt_id == trials[j].attempt_id {
+				return errors.new_literal(err_duplicate_id, .conflict, 'duplicate unit_id or attempt_id in trials')
+			}
+		}
+	}
+	// Canonicalize generation_config_json into a compact JSON object.
+	mut gen_doc := json.parse(lineage.generation_config_json, limits, .reject)!
+	defer {
+		gen_doc.destroy()
+	}
+	gen_root := gen_doc.root()!
+	if gen_root.kind() != .object_val {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'generation_config_json must be a JSON object')
+	}
+	mut gen_buf := []u8{len: lineage.generation_config_json.len * 6 + 64, cap: lineage.generation_config_json.len * 6 + 64}
+	defer {
+		unsafe {
+			gen_buf.free()
+		}
+	}
+	gen_len := json.encode_canonical_from_view_into(mut gen_buf, gen_root, limits, .minimal)!
+
+	// Pre-encode lineage object with generation_config as the final key placeholder "0}" so we can splice gen_buf[..gen_len] cleanly.
+	lin_str_bytes := lineage.dataset_digest.len + lineage.dataset_id.len + lineage.model_digest.len +
+		lineage.model_id.len + lineage.prompt_digest.len + lineage.prompt_id.len +
+		lineage.runner_id.len + lineage.runner_version.len + lineage.scorer_digest.len +
+		lineage.scorer_id.len + lineage.split.len
+	lin_cap := lin_str_bytes * 6 + 512
+	mut lin_enc := json.new_encoder(lin_cap, limits, .minimal)!
+	defer {
+		lin_enc.destroy()
+	}
+	lin_enc.begin_object()!
+	lin_enc.write_key('dataset_digest')!
+	lin_enc.write_string(lineage.dataset_digest)!
+	lin_enc.write_key('dataset_id')!
+	lin_enc.write_string(lineage.dataset_id)!
+	lin_enc.write_key('model_digest')!
+	lin_enc.write_string(lineage.model_digest)!
+	lin_enc.write_key('model_id')!
+	lin_enc.write_string(lineage.model_id)!
+	lin_enc.write_key('prompt_digest')!
+	lin_enc.write_string(lineage.prompt_digest)!
+	lin_enc.write_key('prompt_id')!
+	lin_enc.write_string(lineage.prompt_id)!
+	lin_enc.write_key('runner_id')!
+	lin_enc.write_string(lineage.runner_id)!
+	lin_enc.write_key('runner_version')!
+	lin_enc.write_string(lineage.runner_version)!
+	lin_enc.write_key('scorer_digest')!
+	lin_enc.write_string(lineage.scorer_digest)!
+	lin_enc.write_key('scorer_id')!
+	lin_enc.write_string(lineage.scorer_id)!
+	lin_enc.write_key('split')!
+	lin_enc.write_string(lineage.split)!
+	lin_enc.write_key('generation_config')!
+	lin_enc.write_i64(0)!
+	lin_enc.end_object()!
+	lin_enc.finish()!
+	lin_view := lin_enc.bytes_view()
+	mut out := []u8{cap: trials.len * (lin_view.len + gen_len + 1024)}
+	out.flags.set(.noslices)
+	mut ok := false
+	defer {
+		if !ok && out.cap > 0 {
+			unsafe { out.free() }
+		}
+	}
+	for t in trials {
+		encode_riskweir_row_into(t, attest, lin_view, gen_buf, gen_len, limits, mut out)!
+	}
+	ok = true
+	return out
 }
 
 // export_riskweir_neutral_jsonl_into writes Riskweir-compatible neutral JSONL rows into dst atomically.
 pub fn export_riskweir_neutral_jsonl_into(trials []RiskweirTrial, lineage RiskweirLineage, attest RiskweirAttestation, mut dst []u8, limits json.JsonLimits) !int {
-	_ = trials
-	_ = lineage
-	_ = attest
-	_ = dst
-	_ = limits
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	encoded := encode_riskweir_jsonl_bytes(trials, lineage, attest, limits)!
+	defer {
+		unsafe {
+			if encoded.cap > 0 {
+				encoded.free()
+			}
+		}
+	}
+	if encoded.len > dst.len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for riskweir jsonl')
+	}
+	for i in 0 .. encoded.len {
+		dst[i] = encoded[i]
+	}
+	return encoded.len
 }
 
 // export_riskweir_neutral_jsonl encodes trials into an owned Riskweir-compatible neutral JSONL byte buffer.
 pub fn export_riskweir_neutral_jsonl(trials []RiskweirTrial, lineage RiskweirLineage, attest RiskweirAttestation, limits json.JsonLimits) ![]u8 {
-	_ = trials
-	_ = lineage
-	_ = attest
-	_ = limits
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	return encode_riskweir_jsonl_bytes(trials, lineage, attest, limits)
 }

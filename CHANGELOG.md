@@ -21,8 +21,8 @@ Release timestamps live in Git tags and GitHub Releases.
   journal, receipt, media, tensor, compute, static-memory, or autodiff
   primitives.
 - Add pure-V `plumbline/riskweir` `neutral` JSONL trial export in `ai.eval`
-  (binary outcome, preregistered alpha policy metadata, explicit seed, full
-  model/quantization lineage, and protocol attestation) with zero runtime
+  (binary outcome, explicit seed, 12-key lineage with canonical `generation_config`,
+  protocol attestation, and `RiskweirPolicyMeta` validation) with zero runtime
   dependency on `plumbline`.
 - Verify 0 ASan/LSan/UBSan leaks under `-gc none`, 0 `vlint` diagnostics,
   external `VMODULES` probe (`make ext-probe`), Windows cross-check, and 22

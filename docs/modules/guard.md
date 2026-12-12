@@ -29,4 +29,5 @@ revocation, resource budget reservation, and redacted hash-chained receipts.
 - **Default-deny egress:** destinations not matching an explicit `EgressRule` or exceeding `allowed_max_class` fail closed.
 - **Tool responses remain untrusted:** `validate_tool_result` checks JSON syntax and `codec.schema.Schema` and always returns `ai.UntrustedBytes` with `.tool_output` provenance.
 - **Thread safety:** `Guard` synchronizes permit, approval, revocation, and audit state under an internal `sync.Mutex`.
+- **Lifetime audit ceilings:** `max_permits`, `max_approvals`, and `max_receipts` are lifetime monotonic audit ceilings for a `Guard` instance.
 - Operational approvals and receipts are **never** DRIFT approvals or release gates.

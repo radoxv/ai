@@ -10,6 +10,7 @@ import ai.toolcall
 import base.context as bctx
 import base.errors
 import base.resources
+import inspect
 import observe
 import security
 import security.capabilities
@@ -135,6 +136,145 @@ mut:
 	planner     PlannerRef
 }
 
+fn clone_str_owned(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
+fn free_str_owned(s string) {
+	if s != '' {
+		unsafe { s.free() }
+	}
+}
+
+fn clone_bytes_owned(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut out := []u8{len: src.len, cap: src.len}
+	for i := 0; i < src.len; i++ {
+		out[i] = src[i]
+	}
+	return out
+}
+
+fn free_bytes_owned(b []u8) {
+	if b.cap > 0 {
+		unsafe { b.free() }
+	}
+}
+
+fn clone_plugin_manifest(m sandbox.PluginManifest) sandbox.PluginManifest {
+	mut hcs := []string{cap: m.requested_hostcalls.len}
+	unsafe { hcs.flags.set(.noslices) }
+	for hc in m.requested_hostcalls {
+		hcs << clone_str_owned(hc)
+	}
+	mut mounts := []sandbox.MountRule{cap: m.requested_mounts.len}
+	unsafe { mounts.flags.set(.noslices) }
+	for mr in m.requested_mounts {
+		mounts << sandbox.MountRule{
+			host_path:  clone_str_owned(mr.host_path)
+			guest_path: clone_str_owned(mr.guest_path)
+			mode:       mr.mode
+		}
+	}
+	return sandbox.PluginManifest{
+		name:                clone_str_owned(m.name)
+		abi_version:         m.abi_version
+		artifact_digest:     m.artifact_digest
+		required_backend:    m.required_backend
+		requested_hostcalls: hcs
+		requested_mounts:    mounts
+		needs_network:       m.needs_network
+	}
+}
+
+fn free_plugin_manifest(m sandbox.PluginManifest) {
+	free_str_owned(m.name)
+	if m.requested_hostcalls.cap > 0 {
+		unsafe { m.requested_hostcalls.free() }
+	}
+	for mr in m.requested_mounts {
+		free_str_owned(mr.host_path)
+		free_str_owned(mr.guest_path)
+	}
+	if m.requested_mounts.cap > 0 {
+		unsafe { m.requested_mounts.free() }
+	}
+}
+
+fn clone_run_id(r runs.RunId) runs.RunId {
+	return runs.RunId{
+		tenant_id: clone_str_owned(r.tenant_id)
+		id:        clone_str_owned(r.id)
+	}
+}
+
+fn free_run_id(r runs.RunId) {
+	free_str_owned(r.tenant_id)
+	free_str_owned(r.id)
+}
+
+fn clone_approval_request(p security.Principal, action string, resource_scope string, destination string, data_class ai.DataClass, estimated_cost u64, right u32, params []u8) guard.ApprovalRequest {
+	return guard.ApprovalRequest{
+		principal:                 security.Principal{
+			subject:   clone_str_owned(p.subject)
+			issuer:    clone_str_owned(p.issuer)
+			tenant_id: clone_str_owned(p.tenant_id)
+		}
+		action:                    clone_str_owned(action)
+		kind:                      .tool_invoke
+		resource_scope:            clone_str_owned(resource_scope)
+		destination:               clone_str_owned(destination)
+		data_class:                data_class
+		estimated_cost:            estimated_cost
+		required_capability_right: right
+		params_canonical:          clone_bytes_owned(params)
+		ttl_ns:                    60_000_000_000
+	}
+}
+
+fn free_approval_request(r guard.ApprovalRequest) {
+	free_str_owned(r.principal.subject)
+	free_str_owned(r.principal.issuer)
+	free_str_owned(r.principal.tenant_id)
+	free_str_owned(r.action)
+	free_str_owned(r.resource_scope)
+	free_str_owned(r.destination)
+	free_bytes_owned(r.params_canonical)
+}
+
+fn tool_request_digest(tool_name string, raw_args []u8) inspect.Digest {
+	mut buf := []u8{cap: tool_name.len + 1 + raw_args.len}
+	defer {
+		free_bytes_owned(buf)
+	}
+	for b in tool_name {
+		buf << b
+	}
+	buf << u8(0)
+	for b in raw_args {
+		buf << b
+	}
+	return ai.digest_bytes(buf)
+}
+
+fn capability_covers_scope(mut cap_reg capabilities.CapabilityRegistry, tok capabilities.CapabilityToken, scope string) u32 {
+	rights := [capabilities.right_read, capabilities.right_write, capabilities.right_exec,
+		capabilities.right_network_egress]
+	defer {
+		unsafe { (&array(&rights)).free() }
+	}
+	for r in rights {
+		if _ := cap_reg.check(tok, r, scope) {
+			return r
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	return 0
+}
+
 // allows_direct_model_tool_execution reports false: every tool call crosses ai.toolcall and ai.guard.
 pub fn allows_direct_model_tool_execution() bool {
 	return false
@@ -147,14 +287,72 @@ pub fn has_ambient_authority() bool {
 
 // new_model_proposal constructs an owned ModelProposal after validating untrusted provenance and fields.
 pub fn new_model_proposal(spec ModelProposal) !ModelProposal {
-	_ = spec
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	spec.validate()!
+	return ModelProposal{
+		kind:             spec.kind
+		idempotency_key:  clone_str_owned(spec.idempotency_key)
+		tool_name:        clone_str_owned(spec.tool_name)
+		resource_scope:   clone_str_owned(spec.resource_scope)
+		destination:      clone_str_owned(spec.destination)
+		raw_args:         clone_bytes_owned(spec.raw_args)
+		answer_text:      clone_str_owned(spec.answer_text)
+		usage:            spec.usage
+		provenance:       ai.ProvenanceTag{
+			origin:         spec.provenance.origin
+			data_class:     spec.provenance.data_class
+			source_id:      clone_str_owned(spec.provenance.source_id)
+			tenant_id:      clone_str_owned(spec.provenance.tenant_id)
+			content_digest: spec.provenance.content_digest
+		}
+		sandbox_manifest: clone_plugin_manifest(spec.sandbox_manifest)
+		sandbox_artifact: clone_bytes_owned(spec.sandbox_artifact)
+		sandbox_input:    clone_bytes_owned(spec.sandbox_input)
+		owned:            true
+	}
 }
 
 // validate verifies ModelProposal action kind, untrusted provenance, and required fields.
 pub fn (p ModelProposal) validate() ! {
-	_ = p
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if p.kind == .unset || !ai.is_safe_id(p.idempotency_key) {
+		return errors.new_literal(err_invalid_proposal, .invalid_input, 'proposal kind and idempotency_key must be valid')
+	}
+	p.usage.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_proposal, .invalid_input, 'invalid proposal token usage')
+	}
+	p.provenance.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_proposal, .invalid_input, 'invalid proposal provenance')
+	}
+	if !ai.is_untrusted(p.provenance.origin) {
+		return errors.new_literal(err_invalid_proposal, .invalid_input, 'model proposal must carry untrusted provenance')
+	}
+	match p.kind {
+		.final_answer {
+			if p.answer_text == '' {
+				return errors.new_literal(err_invalid_proposal, .invalid_input, 'final_answer proposal requires non-empty answer_text')
+			}
+		}
+		.request_tool {
+			if !ai.is_safe_id(p.tool_name) || p.resource_scope == '' || p.destination == ''
+				|| p.raw_args.len == 0 {
+				return errors.new_literal(err_invalid_proposal, .invalid_input, 'request_tool proposal missing required fields')
+			}
+		}
+		.request_sandbox_exec {
+			p.sandbox_manifest.validate() or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_invalid_proposal, .invalid_input, 'invalid sandbox_manifest in proposal')
+			}
+			if p.sandbox_artifact.len == 0 {
+				return errors.new_literal(err_invalid_proposal, .invalid_input, 'request_sandbox_exec requires non-empty sandbox_artifact')
+			}
+		}
+		.stop_budget {}
+		.unset {
+			return errors.new_literal(err_invalid_proposal, .invalid_input, 'unset proposal kind')
+		}
+	}
 }
 
 // destroy releases owned ModelProposal allocations idempotently under -gc none.
@@ -163,6 +361,17 @@ pub fn (mut p ModelProposal) destroy() {
 		return
 	}
 	p.owned = false
+	free_str_owned(p.idempotency_key)
+	free_str_owned(p.tool_name)
+	free_str_owned(p.resource_scope)
+	free_str_owned(p.destination)
+	free_bytes_owned(p.raw_args)
+	free_str_owned(p.answer_text)
+	free_str_owned(p.provenance.source_id)
+	free_str_owned(p.provenance.tenant_id)
+	free_plugin_manifest(p.sandbox_manifest)
+	free_bytes_owned(p.sandbox_artifact)
+	free_bytes_owned(p.sandbox_input)
 	p = ModelProposal{}
 }
 
@@ -173,9 +382,17 @@ pub fn no_sandbox() SandboxRunner {
 
 // new_enforced_sandbox_runner constructs a SandboxRunner strictly enforcing .os_enforced_required (rejects .test_mock_only).
 pub fn new_enforced_sandbox_runner(cfg sandbox.SandboxConfig, provider sandbox.IsolationProviderRef) !SandboxRunner {
-	_ = cfg
-	_ = provider
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if cfg.enforcement_mode != .os_enforced_required || !provider.enforces_os_isolation {
+		return errors.new_literal(err_sandbox_required, .conflict, 'OS-enforced sandbox isolation is required')
+	}
+	sb := sandbox.new_sandbox(cfg, provider) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_sandbox_required, .conflict, 'failed to create OS-enforced sandbox')
+	}
+	return SandboxRunner{
+		initialized: true
+		sb:          sb
+	}
 }
 
 // is_valid reports whether SandboxRunner holds an initialized OS-enforced sandbox.
@@ -194,20 +411,43 @@ pub fn (mut r SandboxRunner) destroy() {
 
 // validate checks PlannerRef function pointer and identifier.
 pub fn (p PlannerRef) validate() ! {
-	_ = p
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if p.self == unsafe { nil } || p.plan_fn == unsafe { nil } || !ai.is_safe_id(p.planner_id) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid planner ref')
+	}
 }
 
 // validate checks AgentConfig ceilings, token budget, and clock.
 pub fn (c AgentConfig) validate() ! {
-	_ = c
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if c.max_steps <= 0 || c.max_tool_calls <= 0 || !c.clock.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid agent config ceilings or clock')
+	}
+	c.token_budget.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid agent token budget')
+	}
 }
 
 // validate checks AgentRequest run_id, principal, untrusted prompt, and capability token.
 pub fn (r AgentRequest) validate() ! {
-	_ = r
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	r.run_id.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_request, .invalid_input, 'invalid agent request run_id')
+	}
+	r.principal.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_request, .invalid_input, 'invalid agent request principal')
+	}
+	r.prompt.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_request, .invalid_input, 'invalid agent request prompt')
+	}
+	if r.prompt.provenance.tenant_id != r.run_id.tenant_id
+		|| r.principal.tenant_id != r.run_id.tenant_id {
+		return errors.new_literal(err_invalid_request, .invalid_input, 'agent request tenant mismatch')
+	}
+	if !r.capability.is_valid() {
+		return errors.new_literal(err_invalid_request, .invalid_input, 'agent request capability must be valid')
+	}
 }
 
 // is_valid reports whether AgentOutcome is initialized.
@@ -221,14 +461,27 @@ pub fn (mut o AgentOutcome) destroy() {
 		return
 	}
 	o.initialized = false
+	free_run_id(o.run_id)
 	o.final_output.destroy()
+	if o.has_pending_approval {
+		free_approval_request(o.pending_approval)
+	}
+	o = AgentOutcome{}
 }
 
 // new_agent constructs a bounded Agent orchestrator bound to planner.
 pub fn new_agent(cfg AgentConfig, planner PlannerRef) !Agent {
-	_ = cfg
-	_ = planner
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	cfg.validate()!
+	planner.validate()!
+	return Agent{
+		initialized: true
+		cfg:         cfg
+		planner:     PlannerRef{
+			self:       planner.self
+			plan_fn:    planner.plan_fn
+			planner_id: clone_str_owned(planner.planner_id)
+		}
+	}
 }
 
 // is_valid reports whether Agent is initialized.
@@ -239,18 +492,458 @@ pub fn (a &Agent) is_valid() bool {
 // run executes the bounded agent loop, verifying session.run_id() == req.run_id, replaying recorded steps
 // without repeating side effects, mediating all tool calls through reg + g + cap_reg, and isolating code via sbox.
 pub fn (a &Agent) run(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard, mut cap_reg capabilities.CapabilityRegistry, mut reg toolcall.ToolRegistry, mut session runs.RunSession, mut sbox SandboxRunner) !AgentOutcome {
-	_ = a
-	_ = ctx
-	_ = req
-	_ = g
-	_ = cap_reg
-	_ = reg
-	_ = session
-	_ = sbox
-	return errors.new_literal(err_not_implemented, .unsupported, 'not implemented')
+	if !a.is_valid() || !g.is_valid() || !reg.is_valid() || !session.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized agent, guard, registry, or session')
+	}
+	req.validate()!
+	ai.check_ctx(&ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	s_rid := session.run_id()
+	if s_rid.tenant_id != req.run_id.tenant_id || s_rid.id != req.run_id.id {
+		return errors.new_literal(err_run_id_mismatch, .conflict, 'session run_id does not match request run_id')
+	}
+	mut token_quota := resources.new_quota(a.cfg.token_budget) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize token quota')
+	}
+	mut last_tool_result := ai.new_owned_untrusted_bytes([]u8{}, req.prompt.provenance)!
+	out := a.run_loop(mut ctx, req, mut g, mut cap_reg, mut reg, mut session, mut sbox,
+		mut token_quota, mut last_tool_result) or {
+		last_tool_result.destroy()
+		return err
+	}
+	last_tool_result.destroy()
+	return out
+}
+
+fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard, mut cap_reg capabilities.CapabilityRegistry, mut reg toolcall.ToolRegistry, mut session runs.RunSession, mut sbox SandboxRunner, mut token_quota resources.Quota, mut last_tool_result ai.UntrustedBytes) !AgentOutcome {
+	mut total_usage := ai.TokenUsage{
+		cost: resources.unavailable_cost()
+	}
+	mut steps_executed := 0
+	mut tool_calls_executed := 0
+	mut replayed_steps := 0
+	mut taint := req.prompt.provenance
+
+	for step := 0; step < a.cfg.max_steps; step++ {
+		ai.check_ctx(&ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+		mut prop := a.planner.plan_fn(a.planner.self, &ctx, step, req.prompt, last_tool_result) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == bctx.err_canceled || code == err_canceled {
+				return errors.new_literal(err_canceled, .canceled, 'planner canceled')
+			}
+			if code == bctx.err_deadline_exceeded || code == err_deadline_exceeded {
+				return errors.new_literal(err_deadline_exceeded, .timeout, 'planner deadline exceeded')
+			}
+			return errors.new_literal(err_planner_failed, .unavailable, 'planner failed')
+		}
+		prop.validate() or {
+			prop.destroy()
+			return err
+		}
+		if prop.provenance.tenant_id != req.run_id.tenant_id {
+			prop.destroy()
+			return errors.new_literal(err_invalid_proposal, .conflict, 'proposal provenance tenant mismatch')
+		}
+		taint = ai.combine_provenance(taint, prop.provenance) or {
+			prop.destroy()
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_proposal, .conflict, 'failed to combine proposal provenance')
+		}
+		if prop.usage.total_tokens > 0 {
+			acquired := token_quota.try_acquire(prop.usage.total_tokens) or {
+				prop.destroy()
+				errors.destroy_error(err)
+				return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'token quota acquisition failed')
+			}
+			if !acquired {
+				prop.destroy()
+				return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'agent token budget exceeded')
+			}
+		}
+		total_usage = total_usage.checked_add(prop.usage) or {
+			prop.destroy()
+			errors.destroy_error(err)
+			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'agent token usage overflow')
+		}
+
+		match prop.kind {
+			.stop_budget {
+				prop.destroy()
+				return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'planner stopped on budget')
+			}
+			.final_answer {
+				if rec := session.lookup_recorded(prop.idempotency_key) {
+					if rec.kind != .final_output || rec.status != .succeeded {
+						prop.destroy()
+						return errors.new_literal(err_invalid_proposal, .invalid_input, 'replayed final_answer step kind or status mismatch')
+					}
+					taint = ai.combine_provenance(taint, rec.provenance) or {
+						prop.destroy()
+						errors.destroy_error(err)
+						return errors.new_literal(err_invalid_proposal, .conflict, 'failed to combine replayed final_answer provenance')
+					}
+					recorded_text := rec.payload.bytestr()
+					final_out := ai.new_owned_untrusted_text(recorded_text, taint) or {
+						free_str_owned(recorded_text)
+						prop.destroy()
+						return err
+					}
+					free_str_owned(recorded_text)
+					prop.destroy()
+					return AgentOutcome{
+						run_id:              clone_run_id(req.run_id)
+						completed:           true
+						stop_reason:         .completed
+						steps_executed:      steps_executed + 1
+						tool_calls_executed: tool_calls_executed
+						replayed_steps:      replayed_steps
+						final_output:        final_out
+						total_usage:         total_usage
+						initialized:         true
+					}
+				}
+				ans_digest := ai.digest_str(prop.answer_text)
+				mut ans_bytes := []u8{len: prop.answer_text.len, cap: prop.answer_text.len}
+				for i := 0; i < prop.answer_text.len; i++ {
+					ans_bytes[i] = prop.answer_text[i]
+				}
+				_ = session.record_step(&ctx, runs.StepInput{
+					idempotency_key: prop.idempotency_key
+					kind:            .final_output
+					status:          .succeeded
+					request_digest:  ans_digest
+					payload:         ans_bytes
+					error_code:      0
+					provenance:      taint
+					tokens_used:     prop.usage.total_tokens
+					effects_used:    0
+				}) or {
+					unsafe { ans_bytes.free() }
+					prop.destroy()
+					return err
+				}
+				unsafe { ans_bytes.free() }
+				final_out := ai.new_owned_untrusted_text(prop.answer_text, taint) or {
+					prop.destroy()
+					return err
+				}
+				prop.destroy()
+				return AgentOutcome{
+					run_id:              clone_run_id(req.run_id)
+					completed:           true
+					stop_reason:         .completed
+					steps_executed:      steps_executed + 1
+					tool_calls_executed: tool_calls_executed
+					replayed_steps:      replayed_steps
+					final_output:        final_out
+					total_usage:         total_usage
+					initialized:         true
+				}
+			}
+			.request_tool {
+				if tool_calls_executed >= a.cfg.max_tool_calls {
+					prop.destroy()
+					return AgentOutcome{
+						run_id:              clone_run_id(req.run_id)
+						completed:           false
+						stop_reason:         .max_tool_calls
+						steps_executed:      steps_executed
+						tool_calls_executed: tool_calls_executed
+						replayed_steps:      replayed_steps
+						total_usage:         total_usage
+						initialized:         true
+					}
+				}
+				req_digest := tool_request_digest(prop.tool_name, prop.raw_args)
+				if rec := session.lookup_recorded(prop.idempotency_key) {
+					if rec.status == .uncertain {
+						prop.destroy()
+						return errors.new_literal(err_planner_failed, .conflict, 'cannot replay uncertain tool step')
+					}
+					if rec.kind != .tool_call || !rec.request_digest.equal(req_digest) {
+						prop.destroy()
+						return errors.new_literal(err_invalid_proposal, .invalid_input, 'replayed tool step kind or request digest mismatch')
+					}
+					taint = ai.combine_provenance(taint, rec.provenance) or {
+						prop.destroy()
+						errors.destroy_error(err)
+						return errors.new_literal(err_invalid_proposal, .conflict, 'failed to combine replayed tool provenance')
+					}
+					next_res := ai.new_owned_untrusted_bytes(rec.payload, rec.provenance) or {
+						prop.destroy()
+						return err
+					}
+					last_tool_result.destroy()
+					last_tool_result = next_res
+					replayed_steps++
+					steps_executed++
+					prop.destroy()
+					continue
+				}
+				mut matching_approval := ?guard.ApprovalToken(none)
+				for ap in req.approvals {
+					if ap.is_valid() && ap.action == prop.tool_name
+						&& ap.subject == req.principal.subject
+						&& ap.tenant_id == req.principal.tenant_id {
+						matching_approval = ap
+						break
+					}
+				}
+				if matching_approval == none && reg.requires_approval(prop.tool_name) {
+					right := capability_covers_scope(mut cap_reg, req.capability, prop.resource_scope)
+					if right != 0 {
+						pending := clone_approval_request(req.principal, prop.tool_name,
+							prop.resource_scope, prop.destination, taint.data_class,
+							prop.usage.total_tokens, right, prop.raw_args)
+						prop.destroy()
+						return AgentOutcome{
+							run_id:               clone_run_id(req.run_id)
+							completed:            false
+							stop_reason:          .approval_required
+							steps_executed:       steps_executed
+							tool_calls_executed:  tool_calls_executed
+							replayed_steps:       replayed_steps
+							has_pending_approval: true
+							pending_approval:     pending
+							total_usage:          total_usage
+							initialized:          true
+						}
+					}
+				}
+				_ = session.reserve_step(&ctx, prop.idempotency_key, .tool_call, req_digest,
+					taint, prop.usage.total_tokens, 1) or {
+					prop.destroy()
+					return err
+				}
+				treq := toolcall.ToolRequest{
+					call_id:        prop.idempotency_key
+					tool_name:      prop.tool_name
+					principal:      req.principal
+					resource_scope: prop.resource_scope
+					destination:    prop.destination
+					raw_args:       prop.raw_args
+					provenance:     taint
+					estimated_cost: prop.usage.total_tokens
+				}
+				mut receipt := reg.call(mut ctx, treq, mut g, mut cap_reg, req.capability,
+					matching_approval) or {
+					code := errors.code_of(err)
+					if code == toolcall.err_invalid_args
+						|| code == toolcall.err_authorization_failed {
+						session.finalize_step(&ctx, prop.idempotency_key, .failed, []u8{},
+							code) or { errors.destroy_error(err) }
+					}
+					errors.destroy_error(err)
+					prop.destroy()
+					if code == toolcall.err_canceled {
+						return errors.new_literal(err_canceled, .canceled, 'tool call canceled')
+					}
+					if code == toolcall.err_deadline_exceeded {
+						return errors.new_literal(err_deadline_exceeded, .timeout, 'tool call deadline exceeded')
+					}
+					return errors.new_literal(err_planner_failed, .conflict, 'tool call failed')
+				}
+				session.finalize_step(&ctx, prop.idempotency_key, .succeeded, receipt.result_view(),
+					0) or {
+					receipt.destroy()
+					prop.destroy()
+					return err
+				}
+				taint = ai.combine_provenance(taint, receipt.result_bytes.provenance) or {
+					receipt.destroy()
+					prop.destroy()
+					errors.destroy_error(err)
+					return errors.new_literal(err_invalid_proposal, .conflict, 'failed to combine tool result provenance')
+				}
+				next_res := ai.new_owned_untrusted_bytes(receipt.result_view(), receipt.result_bytes.provenance) or {
+					receipt.destroy()
+					prop.destroy()
+					return err
+				}
+				receipt.destroy()
+				last_tool_result.destroy()
+				last_tool_result = next_res
+				tool_calls_executed++
+				steps_executed++
+				prop.destroy()
+			}
+			.request_sandbox_exec {
+				if tool_calls_executed >= a.cfg.max_tool_calls {
+					prop.destroy()
+					return AgentOutcome{
+						run_id:              clone_run_id(req.run_id)
+						completed:           false
+						stop_reason:         .max_tool_calls
+						steps_executed:      steps_executed
+						tool_calls_executed: tool_calls_executed
+						replayed_steps:      replayed_steps
+						total_usage:         total_usage
+						initialized:         true
+					}
+				}
+				if !sbox.is_valid() {
+					prop.destroy()
+					return errors.new_literal(err_sandbox_required, .conflict, 'OS-enforced sandbox required for code execution')
+				}
+				sb_digest := prop.sandbox_manifest.artifact_digest
+				if rec := session.lookup_recorded(prop.idempotency_key) {
+					if rec.status == .uncertain {
+						prop.destroy()
+						return errors.new_literal(err_planner_failed, .conflict, 'cannot replay uncertain sandbox step')
+					}
+					if rec.kind != .tool_call || !rec.request_digest.equal(sb_digest) {
+						prop.destroy()
+						return errors.new_literal(err_invalid_proposal, .invalid_input, 'replayed sandbox step kind or digest mismatch')
+					}
+					taint = ai.combine_provenance(taint, rec.provenance) or {
+						prop.destroy()
+						errors.destroy_error(err)
+						return errors.new_literal(err_invalid_proposal, .conflict, 'failed to combine replayed sandbox provenance')
+					}
+					next_res := ai.new_owned_untrusted_bytes(rec.payload, rec.provenance) or {
+						prop.destroy()
+						return err
+					}
+					last_tool_result.destroy()
+					last_tool_result = next_res
+					replayed_steps++
+					steps_executed++
+					prop.destroy()
+					continue
+				}
+				scope := if prop.resource_scope != '' { prop.resource_scope } else { '/sandbox' }
+				dest := if prop.destination != '' { prop.destination } else { 'local.sandbox' }
+				mut matching_approval := ?guard.ApprovalToken(none)
+				for ap in req.approvals {
+					if ap.is_valid() && ap.action == 'sandbox_exec'
+						&& ap.subject == req.principal.subject
+						&& ap.tenant_id == req.principal.tenant_id {
+						matching_approval = ap
+						break
+					}
+				}
+				if g.remaining_receipt_capacity() <= 0 {
+					prop.destroy()
+					return errors.new_literal(err_sandbox_required, .limit_exceeded, 'guard receipt capacity exhausted')
+				}
+				eff_req := guard.EffectRequest{
+					principal:                 req.principal
+					action:                    'sandbox_exec'
+					kind:                      .code_exec
+					resource_scope:            scope
+					destination:               dest
+					params_canonical:          prop.sandbox_artifact
+					input_provenance:          taint
+					estimated_cost:            1
+					required_capability_right: capabilities.right_exec
+				}
+				permit := g.authorize(&ctx, eff_req, mut cap_reg, req.capability, matching_approval) or {
+					errors.destroy_error(err)
+					prop.destroy()
+					return errors.new_literal(err_sandbox_required, .conflict, 'sandbox execution authorization denied')
+				}
+				g.verify_and_consume_permit(permit, eff_req) or {
+					errors.destroy_error(err)
+					prop.destroy()
+					return errors.new_literal(err_sandbox_required, .conflict, 'sandbox permit verification failed')
+				}
+				_ = session.reserve_step(&ctx, prop.idempotency_key, .tool_call, sb_digest,
+					taint, prop.usage.total_tokens, 1) or {
+					if _ := g.record_receipt(permit, false, err_planner_failed, 1) {
+					} else {
+						errors.destroy_error(err)
+					}
+					prop.destroy()
+					return err
+				}
+				mut report := sbox.sb.run(mut ctx, prop.sandbox_manifest, prop.sandbox_artifact,
+					prop.sandbox_input) or {
+					code := errors.code_of(err)
+					errors.destroy_error(err)
+					if _ := g.record_receipt(permit, false, err_planner_failed, 1) {
+					} else {
+						errors.destroy_error(err)
+					}
+					prop.destroy()
+					if code == sandbox.err_canceled {
+						return errors.new_literal(err_canceled, .canceled, 'sandbox execution canceled')
+					}
+					if code == sandbox.err_timeout {
+						return errors.new_literal(err_deadline_exceeded, .timeout, 'sandbox execution timed out')
+					}
+					return errors.new_literal(err_planner_failed, .unavailable, 'sandbox execution failed')
+				}
+				if !report.enforced_by_os {
+					if _ := g.record_receipt(permit, false, err_sandbox_required, 1) {
+					} else {
+						errors.destroy_error(err)
+					}
+					report.destroy()
+					prop.destroy()
+					return errors.new_literal(err_sandbox_required, .conflict, 'sandbox execution was not OS-enforced')
+				}
+				sb_prov := ai.ProvenanceTag{
+					origin:         .tool_output
+					data_class:     taint.data_class
+					source_id:      prop.sandbox_manifest.name
+					tenant_id:      req.run_id.tenant_id
+					content_digest: ai.digest_bytes(report.output)
+				}
+				session.finalize_step(&ctx, prop.idempotency_key, .succeeded, report.output,
+					0) or {
+					report.destroy()
+					prop.destroy()
+					return err
+				}
+				_ = g.record_receipt(permit, true, 0, 1) or {
+					errors.destroy_error(err)
+					report.destroy()
+					prop.destroy()
+					return errors.new_literal(err_sandbox_required, .unavailable, 'failed to record sandbox receipt')
+				}
+				taint = ai.combine_provenance(taint, sb_prov) or {
+					report.destroy()
+					prop.destroy()
+					errors.destroy_error(err)
+					return errors.new_literal(err_invalid_proposal, .conflict, 'failed to combine sandbox provenance')
+				}
+				next_res := ai.new_owned_untrusted_bytes(report.output, sb_prov) or {
+					report.destroy()
+					prop.destroy()
+					return err
+				}
+				report.destroy()
+				last_tool_result.destroy()
+				last_tool_result = next_res
+				tool_calls_executed++
+				steps_executed++
+				prop.destroy()
+			}
+			.unset {
+				prop.destroy()
+				return errors.new_literal(err_invalid_proposal, .invalid_input, 'unset proposal kind')
+			}
+		}
+	}
+	return AgentOutcome{
+		run_id:              clone_run_id(req.run_id)
+		completed:           false
+		stop_reason:         .max_steps
+		steps_executed:      steps_executed
+		tool_calls_executed: tool_calls_executed
+		replayed_steps:      replayed_steps
+		total_usage:         total_usage
+		initialized:         true
+	}
 }
 
 // destroy resets Agent state idempotently under -gc none.
 pub fn (mut a Agent) destroy() {
+	if !a.initialized {
+		return
+	}
 	a.initialized = false
+	free_str_owned(a.planner.planner_id)
+	a = Agent{}
 }
