@@ -5,6 +5,8 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## 0.1.3
+
 - Fix `ai.agents` sandbox step finalization in `agents/agents.v`: exhaustively
   match `report.outcome` over all `sandbox.ExitOutcome` variants so only
   `.exited_ok` finalizes `.succeeded`, while `.exited_error`, `.killed_timeout`,
