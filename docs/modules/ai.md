@@ -12,7 +12,7 @@ helper, and honest global boundary predicates reused across all 21 submodules.
 
 ## Public API
 
-- `pub const version = '0.1.0'`
+- `pub const version = '0.1.1'`
 - `TrustOrigin` (`.unset`, `.system_policy`, `.verified_manifest`, `.user_input`, `.retrieved_document`, `.tool_output`, `.model_output`, `.physical_sensor`, `.synthetic_simulation`) + `is_untrusted(o TrustOrigin) bool`
 - `DataClass` (`.unset`, `.public_data`, `.internal`, `.confidential`, `.restricted_pii`, `.secret`) + `data_class_rank(c DataClass) int`, `data_class_exceeds(actual DataClass, max_allowed DataClass) !bool`
 - `QuantizationKind` (`.unset`, `.fp64`, `.fp32`, `.fp16`, `.bf16`, `.int8_symmetric`, `.int8_affine`, `.uint8_affine`, `.int4_block`, `.custom_provider`) + `quantization_name(q QuantizationKind) string`

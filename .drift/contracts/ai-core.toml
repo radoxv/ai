@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["ai.v"]
+code = ["ai.v", "v.mod"]
 
 [cases.boundary-flags-are-honest]
 at = ["unit"]
@@ -21,7 +21,7 @@ when.operation = "ai_boundary_flags"
 then.ok = true
 then.error_code = ""
 then.bool_output = false
-then.text_output = "0.1.0"
+then.text_output = "version_parity_ok"
 
 [cases.unset-provenance-fails-closed]
 at = ["unit"]
@@ -74,7 +74,7 @@ then.error_code = "150005"
 then.category = "invalid_input"
 
 [approval]
-behavior_ref = "dr2b:e53f7687a887"
+behavior_ref = "dr2b:eb678ded036e"
 assurance_ref = "dr2a:ed7d290054c6"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T20:10:27Z
+at = 2026-12-13T10:10:36Z
