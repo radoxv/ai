@@ -595,3 +595,389 @@ fn test_run_suite_mean_cost_no_u64_wrap_and_wilson_extreme_z() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn make_indexed_id(prefix string, idx int) string {
+	mut digits := [20]u8{}
+	mut dlen := 0
+	mut v := idx
+	if v == 0 {
+		digits[0] = `0`
+		dlen = 1
+	} else {
+		for v > 0 {
+			digits[dlen] = u8(`0` + (v % 10))
+			v /= 10
+			dlen++
+		}
+	}
+	total := prefix.len + dlen
+	mut raw := unsafe { malloc_noscan(total + 1) }
+	for i := 0; i < prefix.len; i++ {
+		unsafe {
+			raw[i] = prefix[i]
+		}
+	}
+	for i := 0; i < dlen; i++ {
+		unsafe {
+			raw[prefix.len + i] = digits[dlen - 1 - i]
+		}
+	}
+	unsafe {
+		raw[total] = 0
+		return raw.vstring_with_len(total)
+	}
+}
+
+fn test_linear_indexing_large_batch_dedup_and_leakage() ! {
+	n := 2048
+	mut train_ex := []Example{cap: n}
+	mut eval_ex := []Example{cap: n}
+	mut trials := []RiskweirTrial{cap: n}
+	unsafe {
+		train_ex.flags.set(.noslices)
+		eval_ex.flags.set(.noslices)
+		trials.flags.set(.noslices)
+	}
+	defer {
+		for ex in train_ex {
+			unsafe {
+				ex.unit_id.free()
+				ex.input_text.free()
+			}
+		}
+		for ex in eval_ex {
+			unsafe {
+				ex.unit_id.free()
+				ex.input_text.free()
+			}
+		}
+		for tr in trials {
+			unsafe {
+				tr.unit_id.free()
+				tr.attempt_id.free()
+			}
+		}
+		unsafe {
+			train_ex.free()
+			eval_ex.free()
+			trials.free()
+		}
+	}
+	for i in 0 .. n {
+		// Repeat a content string inside train_ex (i==1 shares i==0 input_text) to verify
+		// duplicate train content hashes never break open-addressing insertion or lookup.
+		tr_text := if i == 1 {
+			'train-input-0'.clone()
+		} else {
+			make_indexed_id('train-input-', i)
+		}
+		train_ex << Example{
+			unit_id:       make_indexed_id('tr-', i)
+			input_text:    tr_text
+			expected_text: 'ok'
+			split:         .train
+		}
+		eval_ex << Example{
+			unit_id:       make_indexed_id('ev-', i)
+			input_text:    make_indexed_id('eval-input-', i)
+			expected_text: 'ok'
+			split:         .test
+		}
+		trials << RiskweirTrial{
+			attempt_id:      make_indexed_id('att-', i)
+			unit_id:         make_indexed_id('u-', i)
+			seed:            RiskweirSeed{
+				kind:    .int_seed
+				int_val: i64(i)
+			}
+			outcome:         .pass_zero
+			recorded_at_utc: '2026-12-13T12:00:00Z'
+		}
+	}
+
+	mut ds_train := new_dataset('ds-train-large', 'v1', .train, train_ex)!
+	defer {
+		ds_train.destroy()
+	}
+	mut ds_eval := new_dataset('ds-eval-large', 'v1', .test, eval_ex)!
+	defer {
+		ds_eval.destroy()
+	}
+	check_no_split_leakage(&ds_train, &ds_eval)!
+
+	// Duplicate unit_id at tail of new_dataset fails with err_duplicate_id.
+	orig_last_uid := train_ex[n - 1].unit_id
+	train_ex[n - 1] = Example{
+		...train_ex[n - 1]
+		unit_id: train_ex[0].unit_id
+	}
+	if mut bad_ds := new_dataset('ds-dup', 'v1', .train, train_ex) {
+		bad_ds.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	train_ex[n - 1] = Example{
+		...train_ex[n - 1]
+		unit_id: orig_last_uid
+	}
+
+	// Late-index unit_id leakage detected (clone replacement to keep eval_ex uniquely owned).
+	orig_eval_uid := eval_ex[n - 1].unit_id
+	eval_ex[n - 1] = Example{
+		...eval_ex[n - 1]
+		unit_id: train_ex[n / 2].unit_id.clone()
+	}
+	unsafe { orig_eval_uid.free() }
+	mut ds_uid_leak := new_dataset('ds-uid-leak', 'v1', .test, eval_ex)!
+	if _ := check_no_split_leakage(&ds_train, &ds_uid_leak) {
+		ds_uid_leak.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_data_leakage
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	ds_uid_leak.destroy()
+	prev_uid := eval_ex[n - 1].unit_id
+	eval_ex[n - 1] = Example{
+		...eval_ex[n - 1]
+		unit_id: 'ev-${n - 1}'
+	}
+	unsafe { prev_uid.free() }
+
+	// Late-index content leakage detected.
+	orig_eval_text := eval_ex[n - 1].input_text
+	eval_ex[n - 1] = Example{
+		...eval_ex[n - 1]
+		input_text: train_ex[n - 2].input_text.clone()
+	}
+	unsafe { orig_eval_text.free() }
+	mut ds_txt_leak := new_dataset('ds-txt-leak', 'v1', .test, eval_ex)!
+	if _ := check_no_split_leakage(&ds_train, &ds_txt_leak) {
+		ds_txt_leak.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_data_leakage
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	ds_txt_leak.destroy()
+	prev_txt := eval_ex[n - 1].input_text
+	eval_ex[n - 1] = Example{
+		...eval_ex[n - 1]
+		input_text: 'eval-input-${n - 1}'
+	}
+	unsafe { prev_txt.free() }
+
+	// Mixed duplicate + invalid item error-precedence preservation in new_dataset:
+	// [A, B{same unit_id, empty input_text}] and [A, X{wrong split}, A] must return err_duplicate_id.
+	mut mix1 := [
+		Example{
+			unit_id:       'u-a'
+			input_text:    'q-a'
+			expected_text: 'ok'
+			split:         .train
+		},
+		Example{
+			unit_id:       'u-a'
+			input_text:    ''
+			expected_text: 'ok'
+			split:         .train
+		},
+	]
+	defer {
+		unsafe { mix1.free() }
+	}
+	if mut mds1 := new_dataset('ds-mix1', 'v1', .train, mix1) {
+		mds1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	mut mix2 := [
+		Example{
+			unit_id:       'u-a'
+			input_text:    'q-a'
+			expected_text: 'ok'
+			split:         .train
+		},
+		Example{
+			unit_id:       'u-x'
+			input_text:    'q-x'
+			expected_text: 'ok'
+			split:         .test
+		},
+		Example{
+			unit_id:       'u-a'
+			input_text:    'q-a2'
+			expected_text: 'ok'
+			split:         .train
+		},
+	]
+	defer {
+		unsafe { mix2.free() }
+	}
+	if mut mds2 := new_dataset('ds-mix2', 'v1', .train, mix2) {
+		mds2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	mut mix3 := [
+		Example{
+			unit_id:       'u-a'
+			input_text:    'q-a'
+			expected_text: 'ok'
+			split:         .train
+		},
+		Example{
+			unit_id:       'u-b'
+			input_text:    'q-b'
+			expected_text: 'ok'
+			split:         .train
+		},
+		Example{
+			unit_id:       'u-c'
+			input_text:    ''
+			expected_text: 'ok'
+			split:         .train
+		},
+		Example{
+			unit_id:       'u-b'
+			input_text:    'q-b2'
+			expected_text: 'ok'
+			split:         .train
+		},
+	]
+	defer {
+		unsafe { mix3.free() }
+	}
+	if mut mds3 := new_dataset('ds-mix3', 'v1', .train, mix3) {
+		mds3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+
+	// Riskweir JSONL export succeeds on 2048 trials and catches late duplicate unit_id / attempt_id.
+	gen_cfg := '{"temperature":0}'.bytes()
+	defer {
+		unsafe { gen_cfg.free() }
+	}
+	d64 := 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+	lin := RiskweirLineage{
+		model_id:               'm1'
+		model_digest:           d64
+		prompt_id:              'p1'
+		prompt_digest:          d64
+		dataset_id:             'ds'
+		dataset_digest:         d64
+		split:                  'test'
+		runner_id:              'r1'
+		runner_version:         '1.0'
+		scorer_id:              's1'
+		scorer_digest:          d64
+		generation_config_json: gen_cfg
+	}
+	att := RiskweirAttestation{
+		status:           .attested_iid
+		attested_by:      'ci'
+		sampling_plan_id: 'plan-1'
+	}
+	lim := json.JsonLimits{
+		max_bytes:        4096
+		max_depth:        8
+		max_members:      32
+		max_string_bytes: 1024
+		max_tokens:       256
+	}
+	mut raw := export_riskweir_neutral_jsonl(trials, lin, att, lim)!
+	assert raw.len > 0
+	unsafe { raw.free() }
+
+	orig_tr_uid := trials[n - 1].unit_id
+	trials[n - 1] = RiskweirTrial{
+		...trials[n - 1]
+		unit_id: trials[0].unit_id.clone()
+	}
+	unsafe { orig_tr_uid.free() }
+	if mut bad_rw := export_riskweir_neutral_jsonl(trials, lin, att, lim) {
+		unsafe { bad_rw.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	prev_tr_uid := trials[n - 1].unit_id
+	trials[n - 1] = RiskweirTrial{
+		...trials[n - 1]
+		unit_id: 'u-${n - 1}'
+	}
+	unsafe { prev_tr_uid.free() }
+
+	orig_tr_att := trials[n - 1].attempt_id
+	trials[n - 1] = RiskweirTrial{
+		...trials[n - 1]
+		attempt_id: trials[n / 2].attempt_id.clone()
+	}
+	unsafe { orig_tr_att.free() }
+	if mut bad_rw2 := export_riskweir_neutral_jsonl(trials, lin, att, lim) {
+		unsafe { bad_rw2.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	prev_tr_att := trials[n - 1].attempt_id
+	trials[n - 1] = RiskweirTrial{
+		...trials[n - 1]
+		attempt_id: 'att-${n - 1}'
+	}
+	unsafe { prev_tr_att.free() }
+
+	// Mixed duplicate + invalid timestamp in Riskweir export preserves err_duplicate_id.
+	mut mix_rw := [
+		RiskweirTrial{
+			attempt_id:      'att-m0'
+			unit_id:         'u-m0'
+			seed:            RiskweirSeed{
+				kind:    .int_seed
+				int_val: 1
+			}
+			outcome:         .pass_zero
+			recorded_at_utc: '2026-12-13T12:00:00Z'
+		},
+		RiskweirTrial{
+			attempt_id:      'att-m0'
+			unit_id:         'u-m1'
+			seed:            RiskweirSeed{
+				kind:    .int_seed
+				int_val: 2
+			}
+			outcome:         .pass_zero
+			recorded_at_utc: 'not-a-timestamp'
+		},
+	]
+	defer {
+		unsafe { mix_rw.free() }
+	}
+	if mut bad_mix_rw := export_riskweir_neutral_jsonl(mix_rw, lin, att, lim) {
+		unsafe { bad_mix_rw.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_id
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+}

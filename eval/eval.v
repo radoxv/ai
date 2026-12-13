@@ -308,6 +308,44 @@ fn is_valid_pinned_digest(s string) bool {
 	return false
 }
 
+fn fnv1a_64_str(s string) u64 {
+	mut h := u64(14695981039346656037)
+	for i := 0; i < s.len; i++ {
+		h ^= u64(s[i])
+		h *= u64(1099511628211)
+	}
+	return h
+}
+
+fn digest_hash_u64(d inspect.Digest) u64 {
+	b := d.bytes()
+	return u64(b[0]) | (u64(b[1]) << 8) | (u64(b[2]) << 16) | (u64(b[3]) << 24) | (u64(b[4]) << 32) | (u64(b[5]) << 40) | (u64(b[6]) << 48) | (u64(b[7]) << 56)
+}
+
+fn index_table_cap(n int) !int {
+	if n < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'negative index size')
+	}
+	// Keep load factor <= 0.5 with power-of-two capacity bounded well below 32-bit int max.
+	max_items := 1 << 28
+	if n > max_items {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'index cardinality exceeds limit')
+	}
+	mut cap := 4
+	need := u64(n) * 2
+	for u64(cap) < need {
+		cap <<= 1
+	}
+	return cap
+}
+
+fn checked_add_len(acc int, delta int) !int {
+	if delta < 0 || acc < 0 || acc > max_int - delta {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'buffer length overflow')
+	}
+	return acc + delta
+}
+
 fn append_u32_le(mut buf []u8, v u32) {
 	buf << u8(v & 0xff)
 	buf << u8((v >> 8) & 0xff)
@@ -334,20 +372,66 @@ pub fn new_dataset(dataset_id string, version string, split DatasetSplit, exampl
 	if !ai.is_safe_id(dataset_id) || version == '' || split == .unset || examples.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid dataset arguments')
 	}
+	slot_cap := index_table_cap(examples.len)!
+	mask := u64(slot_cap - 1)
+	mut unit_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe { unit_slots.flags.set(.noslices) }
+	defer {
+		unsafe { unit_slots.free() }
+	}
+	// Pass 1: index first occurrence of every unit_id and record the smallest
+	// first-occurrence index that has a later duplicate, preserving exact
+	// outer-loop error precedence with Pass 2 validation in O(N).
+	mut first_dup_idx := examples.len
 	for i in 0 .. examples.len {
-		examples[i].validate()!
-		if examples[i].split != split {
+		uid := examples[i].unit_id
+		mut pos := int(fnv1a_64_str(uid) & mask)
+		for {
+			cur := unit_slots[pos]
+			if cur == 0 {
+				unit_slots[pos] = i + 1
+				break
+			}
+			if examples[cur - 1].unit_id == uid {
+				if cur - 1 < first_dup_idx {
+					first_dup_idx = cur - 1
+				}
+				break
+			}
+			pos = int(u64(pos + 1) & mask)
+		}
+	}
+	for i in 0 .. examples.len {
+		ex := examples[i]
+		ex.validate()!
+		if ex.split != split {
 			return errors.new_literal(err_invalid_input, .invalid_input, 'example split does not match dataset split')
 		}
-		for j := i + 1; j < examples.len; j++ {
-			if examples[i].unit_id == examples[j].unit_id {
-				return errors.new_literal(err_duplicate_id, .conflict, 'duplicate unit_id in dataset')
-			}
+		if i == first_dup_idx {
+			return errors.new_literal(err_duplicate_id, .conflict, 'duplicate unit_id in dataset')
 		}
+	}
+	mut hash_total := checked_add_len(4, dataset_id.len)!
+	hash_total = checked_add_len(hash_total, 4)!
+	hash_total = checked_add_len(hash_total, version.len)!
+	hash_total = checked_add_len(hash_total, 4)!
+	for i in 0 .. examples.len {
+		ex := examples[i]
+		hash_total = checked_add_len(hash_total, 4)!
+		hash_total = checked_add_len(hash_total, ex.unit_id.len)!
+		hash_total = checked_add_len(hash_total, 4)!
+		hash_total = checked_add_len(hash_total, ex.input_text.len)!
+		hash_total = checked_add_len(hash_total, 4)!
+		hash_total = checked_add_len(hash_total, ex.expected_text.len)!
+		hash_total = checked_add_len(hash_total, 4)!
+		hash_total = checked_add_len(hash_total, ex.rubric_id.len)!
+		hash_total = checked_add_len(hash_total, 4)!
+		hash_total = checked_add_len(hash_total, ex.source_id.len)!
 	}
 	mut owned_examples := []Example{len: examples.len, cap: examples.len}
 	mut hashes := []inspect.Digest{len: examples.len, cap: examples.len}
-	mut hash_buf := []u8{cap: 256}
+	mut hash_buf := []u8{cap: hash_total}
+	unsafe { hash_buf.flags.set(.noslices) }
 	defer {
 		unsafe {
 			if hash_buf.cap > 0 {
@@ -448,15 +532,95 @@ pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
 	if train_ds.split != .train || eval_ds.split == .train {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'split leakage check requires train vs non-train dataset')
 	}
-	for i in 0 .. train_ds.examples.len {
-		for j in 0 .. eval_ds.examples.len {
-			if train_ds.examples[i].unit_id == eval_ds.examples[j].unit_id {
-				return errors.new_literal(err_data_leakage, .conflict, 'train/eval unit_id leakage detected')
-			}
-			if digests_equal(train_ds.item_hashes[i], eval_ds.item_hashes[j]) {
-				return errors.new_literal(err_data_leakage, .conflict, 'train/eval content leakage detected')
-			}
+	slot_cap := index_table_cap(train_ds.examples.len)!
+	mask := u64(slot_cap - 1)
+	mut unit_slots := []int{len: slot_cap, cap: slot_cap}
+	mut hash_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe {
+		unit_slots.flags.set(.noslices)
+		hash_slots.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			unit_slots.free()
+			hash_slots.free()
 		}
+	}
+	for i in 0 .. train_ds.examples.len {
+		uid := train_ds.examples[i].unit_id
+		mut upos := int(fnv1a_64_str(uid) & mask)
+		for {
+			cur := unit_slots[upos]
+			if cur == 0 {
+				unit_slots[upos] = i + 1
+				break
+			}
+			if train_ds.examples[cur - 1].unit_id == uid {
+				break
+			}
+			upos = int(u64(upos + 1) & mask)
+		}
+		hval := train_ds.item_hashes[i]
+		mut hpos := int(digest_hash_u64(hval) & mask)
+		for {
+			cur := hash_slots[hpos]
+			if cur == 0 {
+				hash_slots[hpos] = i + 1
+				break
+			}
+			if digests_equal(train_ds.item_hashes[cur - 1], hval) {
+				break
+			}
+			hpos = int(u64(hpos + 1) & mask)
+		}
+	}
+	mut best_train := train_ds.examples.len
+	mut best_eval := eval_ds.examples.len
+	mut best_is_content := false
+	for j in 0 .. eval_ds.examples.len {
+		uid := eval_ds.examples[j].unit_id
+		mut upos := int(fnv1a_64_str(uid) & mask)
+		for {
+			cur := unit_slots[upos]
+			if cur == 0 {
+				break
+			}
+			if train_ds.examples[cur - 1].unit_id == uid {
+				ti := cur - 1
+				if ti < best_train || (ti == best_train && (j < best_eval
+					|| (j == best_eval && best_is_content))) {
+					best_train = ti
+					best_eval = j
+					best_is_content = false
+				}
+				break
+			}
+			upos = int(u64(upos + 1) & mask)
+		}
+		hval := eval_ds.item_hashes[j]
+		mut hpos := int(digest_hash_u64(hval) & mask)
+		for {
+			cur := hash_slots[hpos]
+			if cur == 0 {
+				break
+			}
+			if digests_equal(train_ds.item_hashes[cur - 1], hval) {
+				ti := cur - 1
+				if ti < best_train || (ti == best_train && j < best_eval) {
+					best_train = ti
+					best_eval = j
+					best_is_content = true
+				}
+				break
+			}
+			hpos = int(u64(hpos + 1) & mask)
+		}
+	}
+	if best_train < train_ds.examples.len {
+		if best_is_content {
+			return errors.new_literal(err_data_leakage, .conflict, 'train/eval content leakage detected')
+		}
+		return errors.new_literal(err_data_leakage, .conflict, 'train/eval unit_id leakage detected')
 	}
 }
 
@@ -944,6 +1108,10 @@ fn encode_riskweir_row_into(t RiskweirTrial, attest RiskweirAttestation, lin_vie
 	row_enc.finish()!
 	rv := row_enc.bytes_view()
 	// rv ends with ',"lineage":0}' (replace trailing '0}' with spliced lineage object + '}').
+	mut next_len := checked_add_len(out.len, rv.len - 2)!
+	next_len = checked_add_len(next_len, lin_view.len - 2)!
+	next_len = checked_add_len(next_len, gen_len)!
+	_ = checked_add_len(next_len, 3)!
 	for i in 0 .. rv.len - 2 {
 		out << rv[i]
 	}
@@ -965,12 +1133,60 @@ fn encode_riskweir_jsonl_bytes(trials []RiskweirTrial, lineage RiskweirLineage, 
 	if trials.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'trials must not be empty')
 	}
+	slot_cap := index_table_cap(trials.len)!
+	mask := u64(slot_cap - 1)
+	mut unit_slots := []int{len: slot_cap, cap: slot_cap}
+	mut attempt_slots := []int{len: slot_cap, cap: slot_cap}
+	unsafe {
+		unit_slots.flags.set(.noslices)
+		attempt_slots.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			unit_slots.free()
+			attempt_slots.free()
+		}
+	}
+	// Pass 1: index first occurrences of unit_id and attempt_id to preserve exact
+	// outer-loop validation-vs-duplicate error precedence in O(N).
+	mut first_dup_idx := trials.len
+	for i in 0 .. trials.len {
+		t := trials[i]
+		mut upos := int(fnv1a_64_str(t.unit_id) & mask)
+		for {
+			cur := unit_slots[upos]
+			if cur == 0 {
+				unit_slots[upos] = i + 1
+				break
+			}
+			if trials[cur - 1].unit_id == t.unit_id {
+				if cur - 1 < first_dup_idx {
+					first_dup_idx = cur - 1
+				}
+				break
+			}
+			upos = int(u64(upos + 1) & mask)
+		}
+		mut apos := int(fnv1a_64_str(t.attempt_id) & mask)
+		for {
+			cur := attempt_slots[apos]
+			if cur == 0 {
+				attempt_slots[apos] = i + 1
+				break
+			}
+			if trials[cur - 1].attempt_id == t.attempt_id {
+				if cur - 1 < first_dup_idx {
+					first_dup_idx = cur - 1
+				}
+				break
+			}
+			apos = int(u64(apos + 1) & mask)
+		}
+	}
 	for i in 0 .. trials.len {
 		trials[i].validate()!
-		for j := i + 1; j < trials.len; j++ {
-			if trials[i].unit_id == trials[j].unit_id || trials[i].attempt_id == trials[j].attempt_id {
-				return errors.new_literal(err_duplicate_id, .conflict, 'duplicate unit_id or attempt_id in trials')
-			}
+		if i == first_dup_idx {
+			return errors.new_literal(err_duplicate_id, .conflict, 'duplicate unit_id or attempt_id in trials')
 		}
 	}
 	// Canonicalize generation_config_json into a compact JSON object.
@@ -1028,7 +1244,15 @@ fn encode_riskweir_jsonl_bytes(trials []RiskweirTrial, lineage RiskweirLineage, 
 	lin_enc.end_object()!
 	lin_enc.finish()!
 	lin_view := lin_enc.bytes_view()
-	mut out := []u8{cap: trials.len * (lin_view.len + gen_len + 1024)}
+	row_est := u64(lin_view.len) + u64(gen_len) + u64(1024)
+	mut out_cap := 4096
+	if u64(trials.len) <= u64(1 << 28) / row_est {
+		est := u64(trials.len) * row_est
+		out_cap = if est > u64(4096) { int(est) } else { 4096 }
+	} else {
+		out_cap = 1 << 26
+	}
+	mut out := []u8{cap: out_cap}
 	out.flags.set(.noslices)
 	mut ok := false
 	defer {

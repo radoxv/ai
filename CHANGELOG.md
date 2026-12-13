@@ -5,6 +5,15 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## 0.1.2
+
+- Replace all three O(N^2) duplicate/leakage scans in `ai.eval` (`new_dataset`,
+  `check_no_split_leakage`, and `encode_riskweir_jsonl_bytes`) with bounded,
+  deterministic, zero-copy open-addressing `[]int` index tables (0 leaks under
+  `-gc none` LSan) and pre-sized checked `hash_buf` / JSONL output capacity.
+- Add regression tests covering large-batch leakage detection, duplicate
+  `unit_id`/`attempt_id` rejection, and `-gc none` LSan cleanliness.
+
 ## 0.1.1
 
 - Fix `ai.eval.run_suite` `u64` cost accumulation wrap by computing `mean_cost`
