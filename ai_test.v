@@ -5,7 +5,7 @@ import base.errors
 import base.resources
 
 fn test_boundary_predicates_and_version() {
-	assert version == '0.1.1'
+	assert version == '0.1.2'
 	assert !has_ambient_authority()
 	assert !has_physical_actuation_authority()
 	assert !is_drift_release_gate()
