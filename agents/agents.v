@@ -259,6 +259,125 @@ fn tool_request_digest(tool_name string, raw_args []u8) inspect.Digest {
 	return ai.digest_bytes(buf)
 }
 
+struct SandboxOutcomeMapping {
+	ok       bool
+	code     int
+	category errors.Code
+	msg      string
+}
+
+fn classify_sandbox_outcome(outcome sandbox.ExitOutcome) SandboxOutcomeMapping {
+	return match outcome {
+		.exited_ok {
+			SandboxOutcomeMapping{
+				ok: true
+			}
+		}
+		.exited_error {
+			SandboxOutcomeMapping{
+				code:     err_planner_failed
+				category: .conflict
+				msg:      'sandbox execution exited with error'
+			}
+		}
+		.killed_timeout {
+			SandboxOutcomeMapping{
+				code:     err_deadline_exceeded
+				category: .timeout
+				msg:      'sandbox execution timed out'
+			}
+		}
+		.killed_oom {
+			SandboxOutcomeMapping{
+				code:     err_budget_exceeded
+				category: .limit_exceeded
+				msg:      'sandbox execution exceeded memory limit'
+			}
+		}
+		.killed_fuel {
+			SandboxOutcomeMapping{
+				code:     err_budget_exceeded
+				category: .limit_exceeded
+				msg:      'sandbox execution exhausted fuel limit'
+			}
+		}
+		.canceled {
+			SandboxOutcomeMapping{
+				code:     err_canceled
+				category: .canceled
+				msg:      'sandbox execution canceled'
+			}
+		}
+		.provider_fault {
+			SandboxOutcomeMapping{
+				code:     err_planner_failed
+				category: .unavailable
+				msg:      'sandbox provider fault'
+			}
+		}
+		.unset {
+			SandboxOutcomeMapping{
+				code:     err_planner_failed
+				category: .internal
+				msg:      'sandbox execution returned unset outcome'
+			}
+		}
+	}
+}
+
+fn map_sandbox_run_error(code int) SandboxOutcomeMapping {
+	return match code {
+		sandbox.err_canceled {
+			SandboxOutcomeMapping{
+				code:     err_canceled
+				category: .canceled
+				msg:      'sandbox execution canceled'
+			}
+		}
+		sandbox.err_timeout {
+			SandboxOutcomeMapping{
+				code:     err_deadline_exceeded
+				category: .timeout
+				msg:      'sandbox execution timed out'
+			}
+		}
+		sandbox.err_limit_exceeded {
+			SandboxOutcomeMapping{
+				code:     err_budget_exceeded
+				category: .limit_exceeded
+				msg:      'sandbox execution limit exceeded'
+			}
+		}
+		else {
+			SandboxOutcomeMapping{
+				code:     err_planner_failed
+				category: .unavailable
+				msg:      'sandbox execution failed'
+			}
+		}
+	}
+}
+
+fn replayed_sandbox_failure_error(code int) IError {
+	return match code {
+		err_canceled {
+			errors.new_literal(err_canceled, .canceled, 'replayed sandbox step was canceled')
+		}
+		err_deadline_exceeded {
+			errors.new_literal(err_deadline_exceeded, .timeout, 'replayed sandbox step timed out')
+		}
+		err_budget_exceeded {
+			errors.new_literal(err_budget_exceeded, .limit_exceeded, 'replayed sandbox step exceeded resource limit')
+		}
+		err_sandbox_required {
+			errors.new_literal(err_sandbox_required, .conflict, 'replayed sandbox step lacked OS isolation')
+		}
+		else {
+			errors.new_literal(err_planner_failed, .conflict, 'replayed sandbox step failed')
+		}
+	}
+}
+
 fn capability_covers_scope(mut cap_reg capabilities.CapabilityRegistry, tok capabilities.CapabilityToken, scope string) u32 {
 	rights := [capabilities.right_read, capabilities.right_write, capabilities.right_exec,
 		capabilities.right_network_egress]
@@ -796,6 +915,10 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 						prop.destroy()
 						return errors.new_literal(err_invalid_proposal, .invalid_input, 'replayed sandbox step kind or digest mismatch')
 					}
+					if rec.status != .succeeded && rec.status != .replayed {
+						prop.destroy()
+						return replayed_sandbox_failure_error(rec.error_code)
+					}
 					taint = ai.combine_provenance(taint, rec.provenance) or {
 						prop.destroy()
 						errors.destroy_error(err)
@@ -861,20 +984,26 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 					prop.sandbox_input) or {
 					code := errors.code_of(err)
 					errors.destroy_error(err)
-					if _ := g.record_receipt(permit, false, err_planner_failed, 1) {
+					om := map_sandbox_run_error(code)
+					if code == sandbox.err_invalid_manifest
+						|| code == sandbox.err_provider_incapable
+						|| code == sandbox.err_hostcall_denied || code == sandbox.err_mount_denied
+						|| code == sandbox.err_egress_denied
+						|| code == sandbox.err_provider_unavailable
+						|| code == sandbox.err_limit_exceeded {
+						session.finalize_step(&ctx, prop.idempotency_key, .failed, []u8{},
+							om.code) or { errors.destroy_error(err) }
+					}
+					if _ := g.record_receipt(permit, false, om.code, 1) {
 					} else {
 						errors.destroy_error(err)
 					}
 					prop.destroy()
-					if code == sandbox.err_canceled {
-						return errors.new_literal(err_canceled, .canceled, 'sandbox execution canceled')
-					}
-					if code == sandbox.err_timeout {
-						return errors.new_literal(err_deadline_exceeded, .timeout, 'sandbox execution timed out')
-					}
-					return errors.new_literal(err_planner_failed, .unavailable, 'sandbox execution failed')
+					return errors.new_literal(om.code, om.category, om.msg)
 				}
 				if !report.enforced_by_os {
+					session.finalize_step(&ctx, prop.idempotency_key, .failed, []u8{},
+						err_sandbox_required) or { errors.destroy_error(err) }
 					if _ := g.record_receipt(permit, false, err_sandbox_required, 1) {
 					} else {
 						errors.destroy_error(err)
@@ -882,6 +1011,22 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 					report.destroy()
 					prop.destroy()
 					return errors.new_literal(err_sandbox_required, .conflict, 'sandbox execution was not OS-enforced')
+				}
+				match report.outcome {
+					.exited_ok {}
+					.exited_error, .killed_timeout, .killed_oom, .killed_fuel, .canceled,
+					.provider_fault, .unset {
+						om := classify_sandbox_outcome(report.outcome)
+						session.finalize_step(&ctx, prop.idempotency_key, .failed, []u8{},
+							om.code) or { errors.destroy_error(err) }
+						if _ := g.record_receipt(permit, false, om.code, 1) {
+						} else {
+							errors.destroy_error(err)
+						}
+						report.destroy()
+						prop.destroy()
+						return errors.new_literal(om.code, om.category, om.msg)
+					}
 				}
 				sb_prov := ai.ProvenanceTag{
 					origin:         .tool_output

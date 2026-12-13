@@ -5,6 +5,17 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+- Fix `ai.agents` sandbox step finalization in `agents/agents.v`: exhaustively
+  match `report.outcome` over all `sandbox.ExitOutcome` variants so only
+  `.exited_ok` finalizes `.succeeded`, while `.exited_error`, `.killed_timeout`,
+  `.killed_oom`, `.killed_fuel`, `.canceled`, `.provider_fault`, and `.unset`
+  finalize `.failed` with empty payload, record a failed guard receipt, return
+  structured `base.errors` errors fail-closed (including on replay of failed
+  sandbox steps), and clean up cleanly under `-gc none` LSan.
+- Add regression tests in `agents/agents_test.v` covering all `sandbox.ExitOutcome`
+  variants, journal step state and error codes, guard receipts, and durable
+  replay of failed sandbox steps.
+
 ## 0.1.2
 
 - Replace all three O(N^2) duplicate/leakage scans in `ai.eval` (`new_dataset`,

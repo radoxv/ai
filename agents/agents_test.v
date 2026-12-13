@@ -931,3 +931,432 @@ fn test_replay_digest_mismatch_and_final_answer_verbatim() ! {
 	assert out2.final_output.text == 'recorded-answer-v1'
 	out2.destroy()
 }
+
+struct ConfigurableSandboxProvider {
+mut:
+	outcome   sandbox.ExitOutcome
+	exit_code int
+	calls     int
+}
+
+fn configurable_sb_run(self voidptr, mut ctx bctx.Context, manifest sandbox.PluginManifest, artifact_bytes []u8, policy sandbox.EffectiveSandboxPolicy, input []u8, mut dst []u8) !sandbox.ProviderRunResult {
+	_ = ctx
+	_ = manifest
+	_ = artifact_bytes
+	_ = policy
+	_ = input
+	mut st := unsafe { &ConfigurableSandboxProvider(self) }
+	st.calls++
+	out := 'sb-partial-out'
+	for i := 0; i < out.len; i++ {
+		dst[i] = out[i]
+	}
+	return sandbox.ProviderRunResult{
+		outcome:         st.outcome
+		exit_code:       st.exit_code
+		output_len:      out.len
+		wall_elapsed_ms: 2
+	}
+}
+
+struct KeyedSandboxPlanner {
+mut:
+	step_key   string
+	answer_key string
+}
+
+fn keyed_sandbox_planner_fn(self voidptr, ctx &bctx.Context, step int, prompt ai.UntrustedText, last_tool_result ai.UntrustedBytes) !ModelProposal {
+	_ = ctx
+	_ = prompt
+	_ = last_tool_result
+	pl := unsafe { &KeyedSandboxPlanner(self) }
+	prov := ai.ProvenanceTag{
+		origin:     .model_output
+		data_class: .internal
+		source_id:  'planner-sb'
+		tenant_id:  'tenant-1'
+	}
+	usage := ai.new_token_usage(10, 5, 0, resources.unavailable_cost())!
+	if step == 0 {
+		art := [u8(7), 8, 9, 10]
+		inp := [u8(1)]
+		defer {
+			unsafe {
+				art.free()
+				inp.free()
+			}
+		}
+		return new_model_proposal(ModelProposal{
+			kind:             .request_sandbox_exec
+			idempotency_key:  pl.step_key
+			usage:            usage
+			provenance:       prov
+			sandbox_manifest: sandbox.PluginManifest{
+				name:             'plugin-outcome'
+				abi_version:      1
+				artifact_digest:  inspect.sha256_bytes(art)
+				required_backend: .os_process_cgroups
+			}
+			sandbox_artifact: art
+			sandbox_input:    inp
+		})
+	}
+	return new_model_proposal(ModelProposal{
+		kind:            .final_answer
+		idempotency_key: pl.answer_key
+		answer_text:     'sandbox-completed'
+		usage:           usage
+		provenance:      prov
+	})
+}
+
+struct SandboxOutcomeCase {
+	key        string
+	outcome    sandbox.ExitOutcome
+	exit_code  int
+	expect_ok  bool
+	want_code  int
+	want_cat   errors.Code
+	want_state runs.StepStatus
+}
+
+fn test_sandbox_exit_outcomes_fail_closed() ! {
+	// Defense-in-depth unit check for .unset outcome classifier (blocked also at security.sandbox).
+	unset_map := classify_sandbox_outcome(.unset)
+	assert !unset_map.ok
+	assert unset_map.code == err_planner_failed
+	assert unset_map.category == .internal
+
+	clk := observe.system_clock_ref(.system_utc)!
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+
+	mut g := guard.new_guard(guard.GuardConfig{
+		tenant_id:       'tenant-1'
+		max_permits:     32
+		max_approvals:   16
+		max_receipts:    32
+		permit_ttl_ns:   60_000_000_000
+		write_approval:  .not_required
+		egress_approval: .not_required
+		egress_policy:   guard.EgressPolicy{
+			default_deny:      true
+			max_payload_bytes: 4096
+		}
+		audit_cfg:       security.AuditConfig{
+			max_entries:          64
+			max_identifier_bytes: 64
+			max_detail_bytes:     256
+			redactor:             red_ref
+			clock:                clk
+		}
+		token_budget:    resources.finite_limit(4000)
+		effect_budget:   resources.finite_limit(32)
+		clock:           clk
+	})!
+	defer {
+		g.destroy()
+	}
+
+	mut cap_reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     8
+		max_delegation_depth: 2
+		clock:                clk
+	})!
+	defer {
+		cap_reg.destroy()
+	}
+	exec_cap_tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/'
+		tenant_id:       'tenant-1'
+		rights:          capabilities.right_read | capabilities.right_write | capabilities.right_exec
+		expires_at_unix: 2_000_000_000
+	})!
+
+	mut reg := toolcall.new_registry(toolcall.ToolRegistryConfig{
+		max_tools:   4
+		json_limits: json.JsonLimits{
+			max_bytes:        4096
+			max_depth:        8
+			max_tokens:       128
+			max_string_bytes: 512
+			max_members:      16
+		}
+	})!
+	defer {
+		reg.destroy()
+	}
+
+	td := os.temp_dir()
+	defer {
+		unsafe { td.free() }
+	}
+	jpath := if td.ends_with('/') {
+		'${td}ai_agents_sb_outcomes_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_agents_sb_outcomes_${os.getpid()}.jrnl'
+	}
+	defer {
+		os.rm(jpath) or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+		unsafe { jpath.free() }
+	}
+	if os.exists(jpath) {
+		os.rm(jpath) or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+	}
+
+	run_cfg := runs.RunStoreConfig{
+		journal_path:         jpath
+		journal_cfg:          journal.JournalConfig{
+			durability:       pages.DurabilityMode.buffered_write
+			checksum:         codec.ChecksumPolicy.crc32c
+			recovery:         journal.RecoveryMode.strict_fail
+			max_record_bytes: 4096
+			max_total_bytes:  65536
+		}
+		receipt_cfg:          state.ReceiptLedgerConfig{
+			max_entries:       32
+			max_id_bytes:      128
+			max_payload_bytes: 4096
+			capacity_policy:   state.CapacityPolicy.reject_when_full
+		}
+		max_steps:            32
+		max_payload_bytes:    4096
+		global_token_budget:  resources.finite_limit(4000)
+		global_effect_budget: resources.finite_limit(32)
+		clock:                clk
+	}
+
+	mut ctx := bctx.background()
+	rid := runs.RunId{
+		tenant_id: 'tenant-1'
+		id:        'run-sb-outcomes'
+	}
+	mut session := runs.open_run(&ctx, rid, run_cfg)!
+
+	mut pl := KeyedSandboxPlanner{
+		step_key:   'sb-ok'
+		answer_key: 'sb-ok-ans'
+	}
+	mut ag := new_agent(AgentConfig{
+		max_steps:      4
+		max_tool_calls: 4
+		token_budget:   resources.finite_limit(200)
+		clock:          clk
+	}, PlannerRef{
+		self:       &pl
+		plan_fn:    keyed_sandbox_planner_fn
+		planner_id: 'pl-sb'
+	})!
+	defer {
+		ag.destroy()
+	}
+
+	mut prompt := ai.new_owned_untrusted_text('run sandbox', ai.ProvenanceTag{
+		origin:     .user_input
+		data_class: .internal
+		source_id:  'u-sb'
+		tenant_id:  'tenant-1'
+	})!
+	defer {
+		prompt.destroy()
+	}
+	principal := security.Principal{
+		subject:   'alice'
+		issuer:    'idp'
+		tenant_id: 'tenant-1'
+	}
+
+	mut prov_state := ConfigurableSandboxProvider{}
+	os_prov := sandbox.IsolationProviderRef{
+		self:                  &prov_state
+		name:                  'cgroups'
+		backend:               .os_process_cgroups
+		enforces_os_isolation: true
+		supports_policy_fn:    mock_supports_policy
+		run_fn:                configurable_sb_run
+	}
+	mut os_sb := new_enforced_sandbox_runner(make_sandbox_cfg(.os_enforced_required), os_prov)!
+	defer {
+		os_sb.destroy()
+	}
+
+	cases := [
+		SandboxOutcomeCase{
+			key:        'sb-exited-ok'
+			outcome:    .exited_ok
+			exit_code:  0
+			expect_ok:  true
+			want_code:  0
+			want_cat:   .unknown
+			want_state: .succeeded
+		},
+		SandboxOutcomeCase{
+			key:        'sb-exited-error'
+			outcome:    .exited_error
+			exit_code:  1
+			expect_ok:  false
+			want_code:  err_planner_failed
+			want_cat:   .conflict
+			want_state: .failed
+		},
+		SandboxOutcomeCase{
+			key:        'sb-killed-timeout'
+			outcome:    .killed_timeout
+			exit_code:  124
+			expect_ok:  false
+			want_code:  err_deadline_exceeded
+			want_cat:   .timeout
+			want_state: .failed
+		},
+		SandboxOutcomeCase{
+			key:        'sb-killed-oom'
+			outcome:    .killed_oom
+			exit_code:  137
+			expect_ok:  false
+			want_code:  err_budget_exceeded
+			want_cat:   .limit_exceeded
+			want_state: .failed
+		},
+		SandboxOutcomeCase{
+			key:        'sb-killed-fuel'
+			outcome:    .killed_fuel
+			exit_code:  137
+			expect_ok:  false
+			want_code:  err_budget_exceeded
+			want_cat:   .limit_exceeded
+			want_state: .failed
+		},
+		SandboxOutcomeCase{
+			key:        'sb-canceled'
+			outcome:    .canceled
+			exit_code:  130
+			expect_ok:  false
+			want_code:  err_canceled
+			want_cat:   .canceled
+			want_state: .failed
+		},
+		SandboxOutcomeCase{
+			key:        'sb-provider-fault'
+			outcome:    .provider_fault
+			exit_code:  -1
+			expect_ok:  false
+			want_code:  err_planner_failed
+			want_cat:   .unavailable
+			want_state: .failed
+		},
+		SandboxOutcomeCase{
+			key:        'sb-unset'
+			outcome:    .unset
+			exit_code:  0
+			expect_ok:  false
+			want_code:  err_planner_failed
+			want_cat:   .unavailable
+			want_state: .failed
+		},
+	]
+	defer {
+		unsafe { (&array(&cases)).free() }
+	}
+
+	for tc in cases {
+		pl.step_key = tc.key
+		pl.answer_key = 'sb-ok-final'
+		prov_state.outcome = tc.outcome
+		prov_state.exit_code = tc.exit_code
+		before_cap := g.remaining_receipt_capacity()
+
+		if tc.expect_ok {
+			mut out := ag.run(mut ctx, AgentRequest{
+				run_id:     rid
+				principal:  principal
+				prompt:     prompt
+				capability: exec_cap_tok
+			}, mut g, mut cap_reg, mut reg, mut session, mut os_sb)!
+			assert out.completed
+			assert out.final_output.text == 'sandbox-completed'
+			out.destroy()
+		} else {
+			if _ := ag.run(mut ctx, AgentRequest{
+				run_id:     rid
+				principal:  principal
+				prompt:     prompt
+				capability: exec_cap_tok
+			}, mut g, mut cap_reg, mut reg, mut session, mut os_sb) {
+				assert false
+			} else {
+				assert errors.code_of(err) == tc.want_code
+				assert errors.category_of(err) == tc.want_cat
+				errors.destroy_error(err)
+			}
+		}
+
+		assert g.remaining_receipt_capacity() == before_cap - 1
+		rec := session.lookup_recorded(tc.key) or {
+			assert false
+			return
+		}
+		assert rec.status == tc.want_state
+		assert rec.error_code == tc.want_code
+		if tc.expect_ok {
+			assert rec.payload.len == 'sb-partial-out'.len
+		} else {
+			assert rec.payload.len == 0
+		}
+	}
+
+	g.verify_audit_log()!
+	session.close()!
+	session.destroy()
+
+	// Reopen durable journal and verify failed sandbox steps replay fail-closed without re-dispatch.
+	mut session2 := runs.open_run(&ctx, rid, run_cfg)!
+	defer {
+		session2.close() or {}
+		session2.destroy()
+	}
+	calls_before_replay := prov_state.calls
+	pl.step_key = 'sb-killed-timeout'
+	if _ := ag.run(mut ctx, AgentRequest{
+		run_id:     rid
+		principal:  principal
+		prompt:     prompt
+		capability: exec_cap_tok
+	}, mut g, mut cap_reg, mut reg, mut session2, mut os_sb) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		assert errors.category_of(err) == .timeout
+		errors.destroy_error(err)
+	}
+	assert prov_state.calls == calls_before_replay
+
+	pl.step_key = 'sb-killed-oom'
+	if _ := ag.run(mut ctx, AgentRequest{
+		run_id:     rid
+		principal:  principal
+		prompt:     prompt
+		capability: exec_cap_tok
+	}, mut g, mut cap_reg, mut reg, mut session2, mut os_sb) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert prov_state.calls == calls_before_replay
+}
