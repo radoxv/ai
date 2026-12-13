@@ -3,6 +3,7 @@ module eval
 import base.context as bctx
 import base.errors
 import codec.json
+import math
 
 fn exact_match_scorer(self voidptr, ctx &bctx.Context, ex Example, output string) !ScoreOutcome {
 	_ = self
@@ -311,4 +312,286 @@ fn test_riskweir_policy_and_neutral_jsonl_export() ! {
 		errors.destroy_error(err)
 	}
 	assert short_dst[0] == 0x7a && short_dst[1] == 0x7b && short_dst[2] == 0x7c
+}
+
+struct CostSeqState {
+	costs []u64
+mut:
+	idx int
+}
+
+fn cost_seq_scorer(self voidptr, ctx &bctx.Context, ex Example, output string) !ScoreOutcome {
+	_ = ctx
+	_ = ex
+	_ = output
+	mut st := unsafe { &CostSeqState(self) }
+	c := st.costs[st.idx]
+	st.idx++
+	return ScoreOutcome{
+		outcome:    .pass_zero
+		score:      1.0
+		token_cost: c
+	}
+}
+
+fn mid_fail_nan_scorer(self voidptr, ctx &bctx.Context, ex Example, output string) !ScoreOutcome {
+	_ = self
+	_ = ctx
+	_ = output
+	if ex.unit_id == 'u2' {
+		return ScoreOutcome{
+			outcome:    .pass_zero
+			score:      math.nan()
+			token_cost: 1
+		}
+	}
+	return ScoreOutcome{
+		outcome:    .pass_zero
+		score:      1.0
+		token_cost: max_u64
+	}
+}
+
+fn mid_fail_unset_scorer(self voidptr, ctx &bctx.Context, ex Example, output string) !ScoreOutcome {
+	_ = self
+	_ = ctx
+	_ = output
+	if ex.unit_id == 'u2' {
+		return ScoreOutcome{
+			outcome:    .unset
+			score:      1.0
+			token_cost: 1
+		}
+	}
+	return ScoreOutcome{
+		outcome:    .pass_zero
+		score:      1.0
+		token_cost: 5
+	}
+}
+
+fn test_run_suite_mean_cost_no_u64_wrap_and_wilson_extreme_z() ! {
+	ctx := bctx.background()
+	mut exs2 := [
+		Example{
+			unit_id:       'u1'
+			input_text:    'q1'
+			expected_text: 'a1'
+			split:         .test
+		},
+		Example{
+			unit_id:       'u2'
+			input_text:    'q2'
+			expected_text: 'a2'
+			split:         .test
+		},
+	]
+	defer {
+		unsafe { exs2.free() }
+	}
+	mut ds2 := new_dataset('ds-cost', 'v1', .test, exs2)!
+	defer {
+		ds2.destroy()
+	}
+	mut skeys := ['secret'.clone()]
+	defer {
+		unsafe { skeys.free() }
+	}
+	redaction := errors.RedactionPolicy{
+		sensitive_keys: skeys
+		replacement:    '[REDACTED]'
+	}
+	mut outs2 := ['a1'.clone(), 'a2'.clone()]
+	defer {
+		unsafe { outs2.free() }
+	}
+	base_policy := RegressionPolicy{
+		min_pass_rate:        0.5
+		baseline_pass_rate:   0.5
+		max_regression_delta: 0.2
+		confidence_z:         1.96
+		min_samples:          2
+		alpha:                0.05
+	}
+
+	// [max_u64, 1]: exact mean is 2^63, must not wrap total_cost to 0.0.
+	mut costs_wrap := [max_u64, u64(1)]
+	defer {
+		unsafe { costs_wrap.free() }
+	}
+	mut st1 := CostSeqState{
+		costs: costs_wrap
+	}
+	scorer1 := ScorerRef{
+		self:       voidptr(&st1)
+		score_fn:   cost_seq_scorer
+		scorer_id:  'cost-seq-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	mut rep1 := run_suite(&ctx, &ds2, outs2, scorer1, base_policy, redaction)!
+	defer {
+		rep1.destroy()
+	}
+	assert rep1.mean_cost == f64(u64(1) << 63)
+	assert rep1.mean_cost != 0.0
+
+	// [max_u64, max_u64]: exact mean is f64(max_u64) without wrap.
+	mut costs_max := [max_u64, max_u64]
+	defer {
+		unsafe { costs_max.free() }
+	}
+	mut st2 := CostSeqState{
+		costs: costs_max
+	}
+	scorer2 := ScorerRef{
+		self:       voidptr(&st2)
+		score_fn:   cost_seq_scorer
+		scorer_id:  'cost-seq-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	mut rep2 := run_suite(&ctx, &ds2, outs2, scorer2, base_policy, redaction)!
+	defer {
+		rep2.destroy()
+	}
+	assert rep2.mean_cost == f64(max_u64)
+
+	// Remainder preservation ([1, 2] -> 1.5) and exact single-rounded IEEE-754 tie breaking
+	// ([2^53+1, 2^53+2] -> exact mean 9007199254740993.5 rounds to 9007199254740994.0, not ...992.0).
+	mut costs_small := [u64(1), u64(2)]
+	defer {
+		unsafe { costs_small.free() }
+	}
+	mut st_small := CostSeqState{
+		costs: costs_small
+	}
+	scorer_small := ScorerRef{
+		self:       voidptr(&st_small)
+		score_fn:   cost_seq_scorer
+		scorer_id:  'cost-seq-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	mut rep_small := run_suite(&ctx, &ds2, outs2, scorer_small, base_policy, redaction)!
+	defer {
+		rep_small.destroy()
+	}
+	assert rep_small.mean_cost == 1.5
+
+	mut costs_tie := [u64(9007199254740993), u64(9007199254740994)]
+	defer {
+		unsafe { costs_tie.free() }
+	}
+	mut st_tie := CostSeqState{
+		costs: costs_tie
+	}
+	scorer_tie := ScorerRef{
+		self:       voidptr(&st_tie)
+		score_fn:   cost_seq_scorer
+		scorer_id:  'cost-seq-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	mut rep_tie := run_suite(&ctx, &ds2, outs2, scorer_tie, base_policy, redaction)!
+	defer {
+		rep_tie.destroy()
+	}
+	assert rep_tie.mean_cost == 9007199254740994.0
+
+	// Small fractional single-rounded mean: [1, 2, 2] -> exact 5/3 (0x3ffaaaaaaaaaaaab, not ...aa)
+	assert math.f64_bits(mean_from_quot_rem(1, 2, 3)) == math.f64_bits(5.0 / 3.0)
+	assert math.f64_bits(mean_from_quot_rem(1, 2, 3)) == u64(0x3ffaaaaaaaaaaaab)
+
+	// Extreme confidence_z values (1e200, max_f64, 1e155, 1e-200) must never produce NaN/Inf,
+	// and representable subnormal endpoints (1e155, n=2, p=0.5 -> ci_low ~ 5e-311) must be preserved.
+	max_f := math.f64_from_bits(u64(0x7fefffffffffffff))
+	z_values := [1e200, max_f, 1e155, 1e-200]
+	defer {
+		unsafe { z_values.free() }
+	}
+	scorer_exact := ScorerRef{
+		score_fn:   exact_match_scorer
+		scorer_id:  'exact-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	mut mixed_outs := ['a1'.clone(), 'wrong'.clone()]
+	defer {
+		unsafe { mixed_outs.free() }
+	}
+	for zv in z_values {
+		z_pol := RegressionPolicy{
+			min_pass_rate:        0.25
+			baseline_pass_rate:   0.5
+			max_regression_delta: 0.5
+			confidence_z:         zv
+			min_samples:          2
+			alpha:                0.05
+		}
+		mut z_rep := run_suite(&ctx, &ds2, mixed_outs, scorer_exact, z_pol, redaction)!
+		assert math.is_finite(z_rep.ci_low) && math.is_finite(z_rep.ci_high)
+		assert !math.is_nan(z_rep.ci_low) && !math.is_nan(z_rep.ci_high)
+		assert z_rep.ci_low >= 0.0 && z_rep.ci_high <= 1.0 && z_rep.ci_low <= z_rep.ci_high
+		assert z_rep.ci_low <= z_rep.pass_rate && z_rep.pass_rate <= z_rep.ci_high
+		if zv >= 1e200 {
+			assert z_rep.ci_low == 0.0 && z_rep.ci_high == 1.0
+		} else if zv == 1e155 {
+			assert z_rep.ci_low > 4e-311 && z_rep.ci_low < 6e-311
+		}
+		z_rep.destroy()
+	}
+
+	// Independent numeric Wilson oracles covering both branches (z < sqrt(n) and z >= sqrt(n)),
+	// continuity at z == sqrt(n), boundary p=1 (n=20, z=1.96 -> ci_high == 1.0; n=1, z=1e9 -> ci_low ~ 1e-18),
+	// and boundary p=0 (n=1, z=2^-537 -> ci_high == 2^-1074).
+	lo_b1, hi_b1 := wilson_ci(15, 5, 1.96)
+	assert math.abs(lo_b1 - 0.531294990042) < 1e-11 && math.abs(hi_b1 - 0.888139947211) < 1e-11
+	lo_b2, hi_b2 := wilson_ci(1, 1, 1.96)
+	assert math.abs(lo_b2 - 0.094528654801) < 1e-11 && math.abs(hi_b2 - 0.905471345199) < 1e-11
+	// Continuity at switchover z == sqrt(4) == 2.0
+	lo_eq, hi_eq := wilson_ci(3, 1, 2.0)
+	lo_lt, hi_lt := wilson_ci(3, 1, math.f64_from_bits(math.f64_bits(2.0) - 1))
+	assert math.abs(lo_eq - lo_lt) < 1e-14 && math.abs(hi_eq - hi_lt) < 1e-14
+	// Boundary p=1 and p=0 without cancellation
+	lo_all20, hi_all20 := wilson_ci(20, 0, 1.96)
+	assert hi_all20 == 1.0 && math.abs(lo_all20 - 0.838869874505) < 1e-11
+	lo_1e9, hi_1e9 := wilson_ci(1, 0, 1e9)
+	assert hi_1e9 == 1.0 && lo_1e9 > 9e-19 && lo_1e9 < 1.1e-18
+	lo_sub, hi_sub := wilson_ci(0, 1, math.ldexp(1.0, -537))
+	assert lo_sub == 0.0 && hi_sub == math.f64_from_bits(u64(1))
+
+	// Error-path LSan check: mid-suite scorer failure after traces[0] allocated strings.
+	nan_scorer := ScorerRef{
+		score_fn:   mid_fail_nan_scorer
+		scorer_id:  'nan-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	if _ := run_suite(&ctx, &ds2, outs2, nan_scorer, base_policy, redaction) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	unset_scorer := ScorerRef{
+		score_fn:   mid_fail_unset_scorer
+		scorer_id:  'unset-v1'
+		version:    '1.0.0'
+		metric:     .exact_match
+		judge_kind: .deterministic_oracle
+	}
+	if _ := run_suite(&ctx, &ds2, outs2, unset_scorer, base_policy, redaction) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
 }

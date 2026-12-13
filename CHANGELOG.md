@@ -5,6 +5,24 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## 0.1.1
+
+- Fix `ai.eval.run_suite` `u64` cost accumulation wrap by computing `mean_cost`
+  with an exact quotient+remainder accumulator and single-rounded IEEE-754
+  conversion over the full `u64` domain (e.g. `[max_u64, 1]` yields exact
+  `2^63` instead of `0.0`, and `[2^53+1, 2^53+2]` rounds to `2^53+2` without
+  double rounding).
+- Fix Wilson score confidence interval overflow and cancellation in
+  `ai.eval.run_suite` across all finite `confidence_z > 0` (including `1e200`,
+  `1e155`, `p = 0`, and `p = 1`) via scaled boundary formulas and Citardauq
+  rationalization.
+- Add regression tests covering `u64` cost extremes and tie rounding, Wilson
+  numeric oracles on both branches and extreme `confidence_z` bounds, and
+  mid-suite error-path `-gc none` LSan cleanup.
+- Replace literal version pin in `ai-core` DRIFT contract with dynamic `v.mod`
+  parity verification bound to `v.mod` (owner-approved) and align shared
+  CI/release workflow and dependency pins to `radoxv/.github` `v1.0.4`.
+
 ## 0.1.0
 
 - Implement 22 acyclic AI modules covering all 21 Phase-06 V6 catalog surfaces

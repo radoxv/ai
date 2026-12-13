@@ -517,6 +517,113 @@ pub fn (mut r EvalReport) destroy() {
 	r = EvalReport{}
 }
 
+fn mean_from_quot_rem(quot u64, rem u64, n u64) f64 {
+	if n == 0 || (quot == 0 && rem == 0) {
+		return 0.0
+	}
+	if quot == 0 {
+		return f64(rem) / f64(n)
+	}
+	mut bit_len := 0
+	mut tmp := quot
+	for tmp > 0 {
+		bit_len++
+		tmp >>= 1
+	}
+	if bit_len < 53 {
+		frac_bits := 53 - bit_len
+		mut sig := quot
+		mut cur_rem := rem
+		for _ in 0 .. frac_bits {
+			sig <<= 1
+			if cur_rem >= n - cur_rem {
+				sig |= u64(1)
+				cur_rem = cur_rem - (n - cur_rem)
+			} else {
+				cur_rem = cur_rem + cur_rem
+			}
+		}
+		rem_comp := n - cur_rem
+		if cur_rem > rem_comp || (cur_rem == rem_comp && (sig & u64(1)) == 1) {
+			sig += 1
+		}
+		return math.ldexp(f64(sig), -frac_bits)
+	}
+	shift := bit_len - 53
+	if shift == 0 {
+		mut sig := quot
+		rem_comp := n - rem
+		if rem > rem_comp || (rem == rem_comp && (sig & u64(1)) == 1) {
+			sig += 1
+		}
+		return f64(sig)
+	}
+	mut sig := quot >> u64(shift)
+	low_int := quot & ((u64(1) << u64(shift)) - u64(1))
+	half_int := u64(1) << u64(shift - 1)
+	if low_int > half_int || (low_int == half_int && (rem > 0 || (sig & u64(1)) == 1)) {
+		sig += 1
+	}
+	return math.ldexp(f64(sig), shift)
+}
+
+fn wilson_ci(passed int, failed int, z f64) (f64, f64) {
+	observable := passed + failed
+	if observable <= 0 {
+		return 0.0, 1.0
+	}
+	n := f64(observable)
+	sqrt_n := math.sqrt(n)
+	if passed == 0 {
+		ci_high := if z < sqrt_n {
+			s := z / sqrt_n
+			q := s * s
+			q / (1.0 + q)
+		} else {
+			u := sqrt_n / z
+			t := u * u
+			1.0 / (1.0 + t)
+		}
+		return 0.0, math.min(1.0, ci_high)
+	}
+	if failed == 0 {
+		ci_low := if z < sqrt_n {
+			s := z / sqrt_n
+			q := s * s
+			1.0 / (1.0 + q)
+		} else {
+			u := sqrt_n / z
+			t := u * u
+			t / (1.0 + t)
+		}
+		return math.max(0.0, ci_low), 1.0
+	}
+	p := f64(passed) / n
+	qp := f64(failed) / n
+	mut ci_low := 0.0
+	mut ci_high := 1.0
+	if z < sqrt_n {
+		s := z / sqrt_n
+		q := s * s
+		a_lo := p + 0.5 * q
+		a_hi := qp + 0.5 * q
+		b := s * math.sqrt(p * qp + 0.25 * q)
+		ci_low = (p * p) / (a_lo + b)
+		ci_high = 1.0 - (qp * qp) / (a_hi + b)
+	} else {
+		u := sqrt_n / z
+		t := u * u
+		a_lo := 0.5 + p * t
+		a_hi := 0.5 + qp * t
+		b := math.sqrt(0.25 + t * p * qp)
+		pu := p * u
+		qpu := qp * u
+		ci_low = (pu * pu) / (a_lo + b)
+		ci_high = 1.0 - (qpu * qpu) / (a_hi + b)
+	}
+	return math.max(0.0, math.min(p, ci_low)), math.min(1.0, math.max(p, ci_high))
+}
+
 // run_suite evaluates model outputs against ds using an independent ScorerRef and RegressionPolicy.
 pub fn run_suite(ctx &bctx.Context, ds &Dataset, outputs []string, scorer ScorerRef, policy RegressionPolicy, redaction errors.RedactionPolicy) !EvalReport {
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
@@ -551,7 +658,9 @@ pub fn run_suite(ctx &bctx.Context, ds &Dataset, outputs []string, scorer Scorer
 	mut passed := 0
 	mut failed := 0
 	mut unobservable := 0
-	mut total_cost := u64(0)
+	n_u64 := u64(n_items)
+	mut cost_quot := u64(0)
+	mut cost_rem := u64(0)
 	for i in 0 .. n_items {
 		ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 		ex := ds.examples[i]
@@ -568,7 +677,18 @@ pub fn run_suite(ctx &bctx.Context, ds &Dataset, outputs []string, scorer Scorer
 			.unobservable { unobservable++ }
 			.unset {}
 		}
-		total_cost += out.token_cost
+		if n_u64 > 0 {
+			q := out.token_cost / n_u64
+			r := out.token_cost % n_u64
+			cost_quot += q
+			rem_room := n_u64 - cost_rem
+			if r >= rem_room {
+				cost_quot += 1
+				cost_rem = r - rem_room
+			} else {
+				cost_rem += r
+			}
+		}
 		traces[i] = TraceRecord{
 			unit_id:          clone_str(ex.unit_id)
 			outcome:          out.outcome
@@ -580,19 +700,8 @@ pub fn run_suite(ctx &bctx.Context, ds &Dataset, outputs []string, scorer Scorer
 	}
 	observable := passed + failed
 	pass_rate := if observable > 0 { f64(passed) / f64(observable) } else { 0.0 }
-	mut ci_low := 0.0
-	mut ci_high := 1.0
-	if observable > 0 {
-		n := f64(observable)
-		z := policy.confidence_z
-		z2 := z * z
-		denom := 1.0 + z2 / n
-		center := (pass_rate + z2 / (2.0 * n)) / denom
-		half := (z * math.sqrt((pass_rate * (1.0 - pass_rate) + z2 / (4.0 * n)) / n)) / denom
-		ci_low = math.max(0.0, center - half)
-		ci_high = math.min(1.0, center + half)
-	}
-	mean_cost := if n_items > 0 { f64(total_cost) / f64(n_items) } else { 0.0 }
+	ci_low, ci_high := wilson_ci(passed, failed, policy.confidence_z)
+	mean_cost := mean_from_quot_rem(cost_quot, cost_rem, n_u64)
 	verdict := if observable < policy.min_samples {
 		RegressionVerdict.inconclusive_sample_size
 	} else if pass_rate < policy.min_pass_rate
