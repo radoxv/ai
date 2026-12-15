@@ -4,6 +4,7 @@ import ai.tokenizer
 import base.context as bctx
 import base.errors
 import base.resources
+import kernels.random
 import math
 
 fn make_gen_tokenizer() tokenizer.Tokenizer {
@@ -505,4 +506,266 @@ fn test_budget_exhaustion_after_n_tokens_and_max_time_ms() ! {
 		errors.destroy_error(err)
 	}
 	assert st2_box[0].stop_reason() == .deadline_exceeded
+}
+
+// Independent O(V^2) insertion-sort reference oracle matching HEAD d916b7a exact semantics.
+fn oracle_sample_quadratic(logits []f64, allowed []bool, has_mask bool, cfg SamplerConfig, mut rng random.Rng) !tokenizer.TokenId {
+	mut allowed_count := 0
+	for i := 0; i < logits.len; i++ {
+		if !math.is_finite(logits[i]) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite')
+		}
+		if !has_mask || allowed[i] {
+			allowed_count++
+		}
+	}
+	if allowed_count == 0 {
+		return errors.new_literal(err_all_masked, .invalid_input, 'all masked')
+	}
+	mut idxs := []int{len: allowed_count, cap: allowed_count}
+	mut probs := []f64{len: allowed_count, cap: allowed_count}
+	defer {
+		unsafe {
+			idxs.free()
+			probs.free()
+		}
+	}
+	mut k := 0
+	mut max_z := 0.0
+	for i := 0; i < logits.len; i++ {
+		if has_mask && !allowed[i] {
+			continue
+		}
+		z := logits[i] / cfg.temperature
+		if k == 0 || z > max_z {
+			max_z = z
+		}
+		idxs[k] = i
+		probs[k] = z
+		k++
+	}
+	mut sum_p := 0.0
+	for i := 0; i < allowed_count; i++ {
+		p := math.exp(probs[i] - max_z)
+		probs[i] = p
+		sum_p += p
+	}
+	if sum_p <= 0.0 || !math.is_finite(sum_p) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite softmax sum')
+	}
+	for i := 0; i < allowed_count; i++ {
+		probs[i] /= sum_p
+	}
+	for i := 1; i < allowed_count; i++ {
+		kp := probs[i]
+		ki := idxs[i]
+		mut j := i - 1
+		for j >= 0 && (probs[j] < kp || (probs[j] == kp && idxs[j] > ki)) {
+			probs[j + 1] = probs[j]
+			idxs[j + 1] = idxs[j]
+			j--
+		}
+		probs[j + 1] = kp
+		idxs[j + 1] = ki
+	}
+	mut keep := allowed_count
+	if cfg.strategy in [.temperature_top_k, .temperature_top_k_top_p] && cfg.top_k < keep {
+		keep = cfg.top_k
+	}
+	if cfg.strategy in [.temperature_top_p, .temperature_top_k_top_p] {
+		mut cum := 0.0
+		mut nk := keep
+		for i := 0; i < keep; i++ {
+			cum += probs[i]
+			if cum >= cfg.top_p {
+				nk = i + 1
+				break
+			}
+		}
+		keep = nk
+	}
+	mut kept_sum := 0.0
+	for i := 0; i < keep; i++ {
+		kept_sum += probs[i]
+	}
+	u := rng.next_f64_unit()!
+	target := u * kept_sum
+	mut cdf := 0.0
+	mut chosen := keep - 1
+	for i := 0; i < keep; i++ {
+		cdf += probs[i]
+		if target < cdf {
+			chosen = i
+			break
+		}
+	}
+	return tokenizer.TokenId(idxs[chosen])
+}
+
+fn test_ad24_ad26_differential_oracle_parity_and_scratch_reuse() ! {
+	sizes := [1, 2, 19, 20, 21, 64, 512]
+	defer {
+		unsafe { sizes.free() }
+	}
+	strategies := [
+		SamplingStrategy.temperature_top_k,
+		SamplingStrategy.temperature_top_p,
+		SamplingStrategy.temperature_top_k_top_p,
+	]
+	defer {
+		unsafe { strategies.free() }
+	}
+	ks := [1, 3, 20, 40, 256, 1024]
+	defer {
+		unsafe { ks.free() }
+	}
+	mut lcg := u64(0x13579bdf2468ace0)
+	for v in sizes {
+		mut logits := []f64{len: v, cap: v}
+		defer {
+			unsafe { logits.free() }
+		}
+		mut mask := []bool{len: v, cap: v}
+		defer {
+			unsafe { mask.free() }
+		}
+		mut any_allowed := false
+		for i := 0; i < v; i++ {
+			lcg = lcg * u64(6364136223846793005) + u64(1442695040888963407)
+			// Inject frequent ties (quantized buckets) to stress tie-breaking (id asc).
+			bucket := int((lcg >> 33) % u64(13))
+			logits[i] = f64(bucket - 6) * 0.5
+			allowed := (lcg & u64(3)) != 0
+			mask[i] = allowed
+			if allowed {
+				any_allowed = true
+			}
+		}
+		if !any_allowed {
+			mask[0] = true
+		}
+		sync_logits := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		defer {
+			unsafe { sync_logits.free() }
+		}
+		for strat in strategies {
+			for tk in ks {
+				cfg := SamplerConfig{
+					strategy:           strat
+					temperature:        0.75
+					top_k:              tk
+					top_p:              0.85
+					seed:               u64(v * 97 + tk * 13 + int(strat))
+					rng_algo:           .xoshiro256ss_v1
+					repetition_penalty: 1.0
+				}
+				mut s := new_sampler(cfg)!
+				defer {
+					s.destroy()
+					s.destroy()
+				}
+				mut orng := random.seeded(random.seed_from_u64(cfg.seed), cfg.rng_algo)!
+				for _ in 0 .. 4 {
+					got := s.sample_next(logits)!
+					exp := oracle_sample_quadratic(logits, []bool{}, false, cfg, mut orng)!
+					assert got == exp
+					got_m := s.sample_with_mask(logits, mask)!
+					exp_m := oracle_sample_quadratic(logits, mask, true, cfg, mut orng)!
+					assert got_m == exp_m
+				}
+				// Verify RNG state stayed 100% in sync (critical for k == 1) via one extra draw.
+				got_sync := s.sample_next(sync_logits)!
+				exp_sync := oracle_sample_quadratic(sync_logits, []bool{}, false, cfg, mut orng)!
+				assert got_sync == exp_sync
+			}
+		}
+	}
+
+	// Adversarial underflow ties (distinct raw logits that all normalize to 0.0) + ascending/descending/all-equal.
+	underflow_logits := [-800.0, -790.0, -780.0, 0.0, -770.0, -760.0, -750.0, 0.0, -900.0]
+	defer {
+		unsafe { underflow_logits.free() }
+	}
+	uf_cfg := SamplerConfig{
+		strategy:           .temperature_top_k_top_p
+		temperature:        1.0
+		top_k:              5
+		top_p:              1.0
+		seed:               999
+		rng_algo:           .pcg32_v1
+		repetition_penalty: 1.0
+	}
+	mut s_uf := new_sampler(uf_cfg)!
+	defer {
+		s_uf.destroy()
+	}
+	mut orng_uf := random.seeded(random.seed_from_u64(uf_cfg.seed), uf_cfg.rng_algo)!
+	for _ in 0 .. 16 {
+		assert s_uf.sample_next(underflow_logits)! == oracle_sample_quadratic(underflow_logits,
+			[]bool{}, false, uf_cfg, mut orng_uf)!
+	}
+
+	// Verify independent Sampler.clone() shares PRNG state without aliasing scratch storage.
+	mut s_cloned := s_uf.clone()
+	defer {
+		s_cloned.destroy()
+	}
+	assert s_cloned.is_valid()
+	for _ in 0 .. 8 {
+		assert s_uf.sample_next(underflow_logits)! == s_cloned.sample_next(underflow_logits)!
+	}
+
+	// Finite logits that overflow z = logit / temperature to +Inf must fail closed with err_nan_or_inf.
+	ov_logits := [1e308, 0.0, -1e308]
+	defer {
+		unsafe { ov_logits.free() }
+	}
+	ov_cfg := SamplerConfig{
+		strategy:           .temperature_top_k
+		temperature:        1e-10
+		top_k:              2
+		top_p:              1.0
+		seed:               11
+		rng_algo:           .xoshiro256ss_v1
+		repetition_penalty: 1.0
+	}
+	mut s_ov := new_sampler(ov_cfg)!
+	defer {
+		s_ov.destroy()
+	}
+	if _ := s_ov.sample_next(ov_logits) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// Scratch growth & shrink across varying vocabulary sizes with 0 leaks under -gc none LSan.
+	mut s_reuse := new_sampler(SamplerConfig{
+		strategy:           .temperature_top_p
+		temperature:        1.0
+		top_k:              0
+		top_p:              0.9
+		seed:               77
+		rng_algo:           .xoshiro256ss_v1
+		repetition_penalty: 1.0
+	})!
+	defer {
+		s_reuse.destroy()
+		s_reuse.destroy()
+	}
+	reuse_sizes := [32, 2048, 12, 1024]
+	defer {
+		unsafe { reuse_sizes.free() }
+	}
+	for sz in reuse_sizes {
+		mut lv := []f64{len: sz, cap: sz}
+		defer {
+			unsafe { lv.free() }
+		}
+		for i := 0; i < sz; i++ {
+			lv[i] = f64(sz - i) * 0.01
+		}
+		_ = s_reuse.sample_next(lv)!
+	}
 }

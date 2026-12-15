@@ -361,3 +361,298 @@ fn test_high_valued_token_id_no_negative_narrowing() {
 		errors.destroy_error(err)
 	}
 }
+
+fn oracle_matches_at(hay string, pos int, needle string) bool {
+	if needle == '' || pos + needle.len > hay.len {
+		return false
+	}
+	for i := 0; i < needle.len; i++ {
+		if hay[pos + i] != needle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Independent O(|input| * |vocab|) linear-scan oracle matching HEAD d916b7a.
+fn oracle_encode_linear(cfg TokenizerConfig, vocab []string, specials []SpecialTokenSpec, input_text string) ![]TokenSpan {
+	byte_base := TokenId(vocab.len)
+	mut unk_id := TokenId(0)
+	for sp in specials {
+		if sp.kind == .unk {
+			unk_id = sp.id
+		}
+	}
+	mut spans := []TokenSpan{cap: if input_text != '' { input_text.len } else { 1 }}
+	unsafe { spans.flags.set(.noslices) }
+	mut bpos := 0
+	mut cpos := 0
+	for bpos < input_text.len {
+		mut best_len := 0
+		mut best_id := TokenId(0)
+		if cfg.allow_special_in_input {
+			for sp in specials {
+				if sp.text.len > best_len && oracle_matches_at(input_text, bpos, sp.text) {
+					best_len = sp.text.len
+					best_id = sp.id
+				}
+			}
+		}
+		for i := 0; i < vocab.len; i++ {
+			v := vocab[i]
+			if v.len > best_len && oracle_matches_at(input_text, bpos, v) {
+				best_len = v.len
+				best_id = TokenId(i)
+			}
+		}
+		if best_len > 0 {
+			if spans.len >= cfg.max_output_tokens {
+				unsafe { spans.free() }
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_output_tokens')
+			}
+			cps := count_codepoints_in_slice(input_text, bpos, best_len)
+			s_off := if cfg.offset_unit == .bytes { bpos } else { cpos }
+			e_off := if cfg.offset_unit == .bytes { bpos + best_len } else { cpos + cps }
+			spans << TokenSpan{
+				id:    best_id
+				start: s_off
+				end:   e_off
+				unit:  cfg.offset_unit
+			}
+			bpos += best_len
+			cpos += cps
+			continue
+		}
+		cp_bytes := utf8_char_len(input_text[bpos])
+		match cfg.unknown_policy {
+			.reject {
+				unsafe { spans.free() }
+				return errors.new_literal(err_unknown_token, .invalid_input, 'unknown')
+			}
+			.map_to_unk {
+				if spans.len >= cfg.max_output_tokens {
+					unsafe { spans.free() }
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_output_tokens')
+				}
+				s_off := if cfg.offset_unit == .bytes { bpos } else { cpos }
+				e_off := if cfg.offset_unit == .bytes { bpos + cp_bytes } else { cpos + 1 }
+				spans << TokenSpan{
+					id:    unk_id
+					start: s_off
+					end:   e_off
+					unit:  cfg.offset_unit
+				}
+			}
+			.byte_fallback {
+				if spans.len + cp_bytes > cfg.max_output_tokens {
+					unsafe { spans.free() }
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_output_tokens')
+				}
+				for k := 0; k < cp_bytes; k++ {
+					s_off := if cfg.offset_unit == .bytes { bpos + k } else { cpos }
+					e_off := if cfg.offset_unit == .bytes { bpos + k + 1 } else { cpos + 1 }
+					spans << TokenSpan{
+						id:    byte_base + TokenId(input_text[bpos + k])
+						start: s_off
+						end:   e_off
+						unit:  cfg.offset_unit
+					}
+				}
+			}
+			.unset {
+				unsafe { spans.free() }
+				return errors.new_literal(err_invalid_config, .invalid_input, 'unset')
+			}
+		}
+		bpos += cp_bytes
+		cpos += 1
+	}
+	return spans
+}
+
+fn make_tok_label(idx int) string {
+	mut digits := [20]u8{}
+	mut dlen := 0
+	mut v := idx
+	if v == 0 {
+		digits[0] = `0`
+		dlen = 1
+	} else {
+		for v > 0 {
+			digits[dlen] = u8(`0` + (v % 10))
+			v /= 10
+			dlen++
+		}
+	}
+	prefix := 'tok_'
+	total := prefix.len + dlen
+	mut raw := unsafe { malloc_noscan(total + 1) }
+	for i := 0; i < prefix.len; i++ {
+		unsafe {
+			raw[i] = prefix[i]
+		}
+	}
+	for i := 0; i < dlen; i++ {
+		unsafe {
+			raw[prefix.len + i] = digits[dlen - 1 - i]
+		}
+	}
+	unsafe {
+		raw[total] = 0
+		return raw.vstring_with_len(total)
+	}
+}
+
+fn test_ad25_compact_trie_differential_oracle_specials_and_precedence() ! {
+	// Overlapping prefixes, short special vs long vocab, short vocab vs long special, UTF-8 & emoji.
+	vocab := ['a', 'ab', 'abc', 'abcd', 'abx', '<', '<e', '<eos>!', 'café', 'é', '🚀', ' ']
+	defer {
+		unsafe { (&array(&vocab)).free() }
+	}
+	specials := [
+		SpecialTokenSpec{
+			id:   500
+			text: '<eos>'
+			kind: .eos
+		},
+		SpecialTokenSpec{
+			id:   501
+			text: '!'
+			kind: .control
+		},
+		SpecialTokenSpec{
+			id:   502
+			text: '<unk>'
+			kind: .unk
+		},
+	]
+	defer {
+		unsafe { specials.free() }
+	}
+	inputs := [
+		'',
+		'a ab abc abcd abce abx',
+		'<eos> <eos>! <e < !',
+		'café é 🚀 😀🎉 <unk> xyz',
+		'<<<<eos><eos>!abcdabx!🚀',
+	]
+	defer {
+		unsafe { (&array(&inputs)).free() }
+	}
+	units := [OffsetUnit.bytes, OffsetUnit.codepoints]
+	defer {
+		unsafe { units.free() }
+	}
+	policies := [UnknownTokenPolicy.byte_fallback, UnknownTokenPolicy.map_to_unk]
+	defer {
+		unsafe { policies.free() }
+	}
+	allow_flags := [true, false]
+	defer {
+		unsafe { allow_flags.free() }
+	}
+	for unit in units {
+		for pol in policies {
+			for allow_sp in allow_flags {
+				cfg := TokenizerConfig{
+					vocab_version:          'v1'
+					corpus_id:              'oracle'
+					offset_unit:            unit
+					unknown_policy:         pol
+					max_input_bytes:        4096
+					max_output_tokens:      1024
+					allow_special_in_input: allow_sp
+				}
+				mut tok := new_tokenizer(cfg, vocab, specials)!
+				for inp in inputs {
+					mut om := tok.encode_with_offsets(inp)!
+					exp := oracle_encode_linear(cfg, vocab, specials, inp)!
+					assert om.len() == exp.len
+					for idx := 0; idx < exp.len; idx++ {
+						got_sp := om.at(idx)!
+						assert got_sp == exp[idx]
+					}
+					om.destroy()
+					unsafe { exp.free() }
+				}
+				tok.destroy()
+				tok.destroy()
+			}
+		}
+	}
+
+	// Multibyte byte_fallback hitting exact max_output_tokens ceiling (4-byte emoji needs 4 tokens).
+	tight_cfg := TokenizerConfig{
+		vocab_version:     'v1'
+		corpus_id:         'tight'
+		offset_unit:       .codepoints
+		unknown_policy:    .byte_fallback
+		max_input_bytes:   64
+		max_output_tokens: 3
+	}
+	mut tok_tight := new_tokenizer(tight_cfg, vocab, specials)!
+	defer {
+		tok_tight.destroy()
+	}
+	if _ := tok_tight.encode_with_offsets('😀') {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Constructor error precedence parity:
+	// [a, a, ''] -> err_token_collision (at index 1 before empty at index 2).
+	// [a, '', a] -> err_invalid_config (at index 1 before dup at index 2).
+	base_cfg := make_byte_fallback_cfg(.bytes)
+	dup_then_empty := ['a', 'a', '']
+	defer {
+		unsafe { (&array(&dup_then_empty)).free() }
+	}
+	if mut t_bad1 := new_tokenizer(base_cfg, dup_then_empty, []SpecialTokenSpec{}) {
+		t_bad1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_token_collision
+		errors.destroy_error(err)
+	}
+	empty_then_dup := ['a', '', 'a']
+	defer {
+		unsafe { (&array(&empty_then_dup)).free() }
+	}
+	if mut t_bad2 := new_tokenizer(base_cfg, empty_then_dup, []SpecialTokenSpec{}) {
+		t_bad2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Large 4096-entry vocabulary build, encode, and idempotent destroy under -gc none LSan.
+	n_large := 4096
+	mut large_vocab := []string{len: n_large, cap: n_large}
+	unsafe { large_vocab.flags.set(.noslices) }
+	defer {
+		for s in large_vocab {
+			unsafe { s.free() }
+		}
+		unsafe { (&array(&large_vocab)).free() }
+	}
+	for i := 0; i < n_large; i++ {
+		large_vocab[i] = make_tok_label(i)
+	}
+	mut tok_large := new_tokenizer(base_cfg, large_vocab, []SpecialTokenSpec{})!
+	defer {
+		tok_large.destroy()
+		tok_large.destroy()
+	}
+	large_ids := tok_large.encode('tok_0tok_4095tok_1234')!
+	defer {
+		unsafe { large_ids.free() }
+	}
+	assert large_ids.len == 3
+	assert large_ids[0] == TokenId(0)
+	assert large_ids[1] == TokenId(4095)
+	assert large_ids[2] == TokenId(1234)
+}

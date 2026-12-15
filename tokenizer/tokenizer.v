@@ -90,6 +90,22 @@ pub:
 	allow_special_in_input bool
 }
 
+struct TrieNode {
+mut:
+	first_byte  u8
+	has_token   bool
+	token_id    TokenId
+	edge_off    int
+	edge_len    int
+	first_child int
+	child_count int
+}
+
+struct TrieEntry {
+	text string
+	id   TokenId
+}
+
 // Tokenizer encodes UTF-8 text into TokenIds and decodes TokenIds back to UTF-8.
 pub struct Tokenizer {
 mut:
@@ -98,6 +114,8 @@ mut:
 	digest      inspect.Digest
 	vocab       []string
 	specials    []SpecialTokenSpec
+	trie_nodes  []TrieNode
+	trie_edges  []u8
 	byte_base   TokenId
 	unk_id      TokenId
 	has_unk     bool
@@ -122,16 +140,353 @@ fn free_str_owned(s string) {
 	}
 }
 
-fn matches_at(haystack string, pos int, needle string) bool {
-	if needle == '' || pos + needle.len > haystack.len {
-		return false
+fn fnv1a_64_str(s string) u64 {
+	mut h := u64(14695981039346656037)
+	for i := 0; i < s.len; i++ {
+		h ^= u64(s[i])
+		h *= u64(1099511628211)
 	}
-	for i := 0; i < needle.len; i++ {
-		if haystack[pos + i] != needle[i] {
-			return false
+	return h
+}
+
+fn hash_u32(v u32) u64 {
+	mut h := u64(v) ^ u64(0x9e3779b97f4a7c15)
+	h ^= h >> 30
+	h *= u64(0xbf58476d1ce4e5b9)
+	h ^= h >> 27
+	h *= u64(0x94d049bb133111eb)
+	return h ^ (h >> 31)
+}
+
+fn hash_table_cap(n int) !int {
+	if n < 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'negative table size')
+	}
+	max_items := 1 << 28
+	if n > max_items {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'vocabulary cardinality exceeds limit')
+	}
+	mut cap := 4
+	need := u64(n) * 2
+	for u64(cap) < need {
+		cap <<= 1
+	}
+	return cap
+}
+
+fn str_less_bytes(a string, b string) bool {
+	min_len := if a.len < b.len { a.len } else { b.len }
+	for i := 0; i < min_len; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
 		}
 	}
-	return true
+	return a.len < b.len
+}
+
+fn sort_trie_entries(mut entries []TrieEntry) {
+	n := entries.len
+	if n <= 1 {
+		return
+	}
+	cutoff := 16
+	mut lo := 0
+	for lo < n {
+		rem := n - lo
+		hi := if rem > cutoff { lo + cutoff } else { n }
+		for i := lo + 1; i < hi; i++ {
+			key := entries[i]
+			mut j := i - 1
+			for j >= lo && str_less_bytes(key.text, entries[j].text) {
+				entries[j + 1] = entries[j]
+				j--
+			}
+			entries[j + 1] = key
+		}
+		lo = hi
+	}
+	if n <= cutoff {
+		return
+	}
+	mut tmp := []TrieEntry{len: n, cap: n}
+	unsafe { tmp.flags.set(.noslices) }
+	defer {
+		unsafe { tmp.free() }
+	}
+	mut width := cutoff
+	mut src_primary := true
+	for width < n {
+		mut left := 0
+		for left < n {
+			rem := n - left
+			mid := if rem > width { left + width } else { n }
+			right := if rem > width && rem - width > width { mid + width } else { n }
+			mut a := left
+			mut b := mid
+			mut out := left
+			if src_primary {
+				for a < mid && b < right {
+					if str_less_bytes(entries[b].text, entries[a].text) {
+						tmp[out] = entries[b]
+						b++
+					} else {
+						tmp[out] = entries[a]
+						a++
+					}
+					out++
+				}
+				for a < mid {
+					tmp[out] = entries[a]
+					a++
+					out++
+				}
+				for b < right {
+					tmp[out] = entries[b]
+					b++
+					out++
+				}
+			} else {
+				for a < mid && b < right {
+					if str_less_bytes(tmp[b].text, tmp[a].text) {
+						entries[out] = tmp[b]
+						b++
+					} else {
+						entries[out] = tmp[a]
+						a++
+					}
+					out++
+				}
+				for a < mid {
+					entries[out] = tmp[a]
+					a++
+					out++
+				}
+				for b < right {
+					entries[out] = tmp[b]
+					b++
+					out++
+				}
+			}
+			left = right
+		}
+		src_primary = !src_primary
+		if width > max_int / 2 {
+			break
+		}
+		width <<= 1
+	}
+	if !src_primary {
+		for i := 0; i < n; i++ {
+			entries[i] = tmp[i]
+		}
+	}
+}
+
+// build_compact_trie builds a BFS-contiguous, path-compressed flat radix trie
+// over all unique non-empty vocabulary (and optional special) token strings.
+fn build_compact_trie(vocab []string, specials []SpecialTokenSpec, include_specials bool) !([]TrieNode, []u8) {
+	spec_count := if include_specials { specials.len } else { 0 }
+	if vocab.len > max_int - spec_count {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'trie entry count overflow')
+	}
+	k_count := vocab.len + spec_count
+	if k_count > (max_int - 1) / 2 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'trie node count overflow')
+	}
+	mut total_edge_bytes := 0
+	for v in vocab {
+		if v.len > max_int - total_edge_bytes {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'trie edge byte size overflow')
+		}
+		total_edge_bytes += v.len
+	}
+	if include_specials {
+		for sp in specials {
+			if sp.text.len > max_int - total_edge_bytes {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'trie edge byte size overflow')
+			}
+			total_edge_bytes += sp.text.len
+		}
+	}
+	mut entries := []TrieEntry{len: k_count, cap: k_count}
+	unsafe { entries.flags.set(.noslices) }
+	defer {
+		unsafe { entries.free() }
+	}
+	for i := 0; i < vocab.len; i++ {
+		entries[i] = TrieEntry{
+			text: vocab[i]
+			id:   TokenId(i)
+		}
+	}
+	if include_specials {
+		for i := 0; i < specials.len; i++ {
+			entries[vocab.len + i] = TrieEntry{
+				text: specials[i].text
+				id:   specials[i].id
+			}
+		}
+	}
+	sort_trie_entries(mut entries)
+
+	max_nodes := k_count * 2 + 1
+	edge_cap := if total_edge_bytes > 0 { total_edge_bytes } else { 1 }
+	mut nodes := []TrieNode{cap: max_nodes}
+	mut edges := []u8{cap: edge_cap}
+	mut q_node := []int{cap: max_nodes}
+	mut q_lo := []int{cap: max_nodes}
+	mut q_hi := []int{cap: max_nodes}
+	mut q_depth := []int{cap: max_nodes}
+	unsafe {
+		nodes.flags.set(.noslices)
+		edges.flags.set(.noslices)
+		q_node.flags.set(.noslices)
+		q_lo.flags.set(.noslices)
+		q_hi.flags.set(.noslices)
+		q_depth.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			q_node.free()
+			q_lo.free()
+			q_hi.free()
+			q_depth.free()
+		}
+	}
+	nodes << TrieNode{}
+	q_node << 0
+	q_lo << 0
+	q_hi << k_count
+	q_depth << 0
+	mut q_head := 0
+	for q_head < q_node.len {
+		u := q_node[q_head]
+		mut lo := q_lo[q_head]
+		hi := q_hi[q_head]
+		depth := q_depth[q_head]
+		q_head++
+		if lo < hi && entries[lo].text.len == depth {
+			nodes[u].has_token = true
+			nodes[u].token_id = entries[lo].id
+			lo++
+		}
+		if lo >= hi {
+			continue
+		}
+		nodes[u].first_child = nodes.len
+		mut child_cnt := 0
+		mut p := lo
+		for p < hi {
+			fb := entries[p].text[depth]
+			g_lo := p
+			p++
+			for p < hi && entries[p].text[depth] == fb {
+				p++
+			}
+			g_hi := p
+			first_s := entries[g_lo].text
+			last_s := entries[g_hi - 1].text
+			rem_a := first_s.len - depth
+			rem_b := last_s.len - depth
+			min_rem := if rem_a < rem_b { rem_a } else { rem_b }
+			mut lcp := 1
+			for lcp < min_rem && first_s[depth + lcp] == last_s[depth + lcp] {
+				lcp++
+			}
+			edge_off := edges.len
+			for k := 0; k < lcp; k++ {
+				edges << first_s[depth + k]
+			}
+			child_idx := nodes.len
+			nodes << TrieNode{
+				first_byte: fb
+				edge_off:   edge_off
+				edge_len:   lcp
+			}
+			q_node << child_idx
+			q_lo << g_lo
+			q_hi << g_hi
+			q_depth << depth + lcp
+			child_cnt++
+		}
+		nodes[u].child_count = child_cnt
+	}
+	return nodes, edges
+}
+
+fn (t &Tokenizer) trie_longest_match(input_text string, bpos int) (int, TokenId) {
+	if t.trie_nodes.len == 0 {
+		return 0, TokenId(0)
+	}
+	mut u := 0
+	mut pos := bpos
+	mut best_len := 0
+	mut best_id := TokenId(0)
+	in_len := input_text.len
+	for pos < in_len {
+		fc := t.trie_nodes[u].first_child
+		cc := t.trie_nodes[u].child_count
+		if cc == 0 {
+			break
+		}
+		target := input_text[pos]
+		mut found_idx := -1
+		if cc <= 8 {
+			end_c := fc + cc
+			for c := fc; c < end_c; c++ {
+				fb := t.trie_nodes[c].first_byte
+				if fb == target {
+					found_idx = c
+					break
+				}
+				if fb > target {
+					break
+				}
+			}
+		} else {
+			mut lo := fc
+			mut hi := fc + cc - 1
+			for lo <= hi {
+				mid := lo + ((hi - lo) >> 1)
+				fb := t.trie_nodes[mid].first_byte
+				if fb == target {
+					found_idx = mid
+					break
+				}
+				if fb < target {
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+		}
+		if found_idx < 0 {
+			break
+		}
+		child := t.trie_nodes[found_idx]
+		elen := child.edge_len
+		if pos + elen > in_len {
+			break
+		}
+		mut matched := true
+		eoff := child.edge_off
+		for k := 1; k < elen; k++ {
+			if t.trie_edges[eoff + k] != input_text[pos + k] {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			break
+		}
+		pos += elen
+		u = found_idx
+		if child.has_token {
+			best_len = pos - bpos
+			best_id = child.token_id
+		}
+	}
+	return best_len, best_id
 }
 
 fn utf8_char_len(b u8) int {
@@ -284,6 +639,16 @@ pub fn new_tokenizer(cfg TokenizerConfig, vocab []string, specials []SpecialToke
 	if vocab.len == 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'vocab must not be empty')
 	}
+	if u64(vocab.len) + u64(256) > u64(max_u32) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'vocab exceeds TokenId address space')
+	}
+	v_cap := hash_table_cap(vocab.len)!
+	v_mask := u64(v_cap - 1)
+	mut vocab_slots := []int{len: v_cap, cap: v_cap}
+	unsafe { vocab_slots.flags.set(.noslices) }
+	defer {
+		unsafe { vocab_slots.free() }
+	}
 	for i := 0; i < vocab.len; i++ {
 		v := vocab[i]
 		if v == '' {
@@ -293,10 +658,17 @@ pub fn new_tokenizer(cfg TokenizerConfig, vocab []string, specials []SpecialToke
 			errors.destroy_error(err)
 			return errors.new_literal(err_invalid_utf8, .invalid_input, 'vocab entry is invalid utf-8')
 		}
-		for j := 0; j < i; j++ {
-			if vocab[j] == v {
+		mut pos := int(fnv1a_64_str(v) & v_mask)
+		for {
+			cur := vocab_slots[pos]
+			if cur == 0 {
+				vocab_slots[pos] = i + 1
+				break
+			}
+			if vocab[cur - 1] == v {
 				return errors.new_literal(err_token_collision, .conflict, 'duplicate vocab entry')
 			}
+			pos = int(u64(pos + 1) & v_mask)
 		}
 	}
 	byte_base := TokenId(vocab.len)
@@ -307,31 +679,73 @@ pub fn new_tokenizer(cfg TokenizerConfig, vocab []string, specials []SpecialToke
 	}
 	mut has_unk := false
 	mut unk_id := TokenId(0)
-	for i := 0; i < specials.len; i++ {
-		sp := specials[i]
-		sp.validate()!
-		if sp.id < reserved_end {
-			return errors.new_literal(err_token_collision, .conflict, 'special token id collides with base or byte-fallback vocab')
+	if specials.len > 0 {
+		s_cap := hash_table_cap(specials.len)!
+		s_mask := u64(s_cap - 1)
+		mut spec_text_slots := []int{len: s_cap, cap: s_cap}
+		mut spec_id_slots := []int{len: s_cap, cap: s_cap}
+		unsafe {
+			spec_text_slots.flags.set(.noslices)
+			spec_id_slots.flags.set(.noslices)
 		}
-		for v in vocab {
-			if sp.text == v {
-				return errors.new_literal(err_token_collision, .conflict, 'special token text collides with vocab entry')
+		defer {
+			unsafe {
+				spec_text_slots.free()
+				spec_id_slots.free()
 			}
 		}
-		for j := 0; j < i; j++ {
-			if specials[j].id == sp.id || specials[j].text == sp.text {
-				return errors.new_literal(err_token_collision, .conflict, 'duplicate special token id or text')
+		for i := 0; i < specials.len; i++ {
+			sp := specials[i]
+			sp.validate()!
+			if sp.id < reserved_end {
+				return errors.new_literal(err_token_collision, .conflict, 'special token id collides with base or byte-fallback vocab')
 			}
-		}
-		if sp.kind == .unk {
-			has_unk = true
-			unk_id = sp.id
+			mut vpos := int(fnv1a_64_str(sp.text) & v_mask)
+			for {
+				cur := vocab_slots[vpos]
+				if cur == 0 {
+					break
+				}
+				if vocab[cur - 1] == sp.text {
+					return errors.new_literal(err_token_collision, .conflict, 'special token text collides with vocab entry')
+				}
+				vpos = int(u64(vpos + 1) & v_mask)
+			}
+			mut ipos := int(hash_u32(u32(sp.id)) & s_mask)
+			for {
+				cur := spec_id_slots[ipos]
+				if cur == 0 {
+					spec_id_slots[ipos] = i + 1
+					break
+				}
+				if specials[cur - 1].id == sp.id {
+					return errors.new_literal(err_token_collision, .conflict, 'duplicate special token id or text')
+				}
+				ipos = int(u64(ipos + 1) & s_mask)
+			}
+			mut tpos := int(fnv1a_64_str(sp.text) & s_mask)
+			for {
+				cur := spec_text_slots[tpos]
+				if cur == 0 {
+					spec_text_slots[tpos] = i + 1
+					break
+				}
+				if specials[cur - 1].text == sp.text {
+					return errors.new_literal(err_token_collision, .conflict, 'duplicate special token id or text')
+				}
+				tpos = int(u64(tpos + 1) & s_mask)
+			}
+			if sp.kind == .unk {
+				has_unk = true
+				unk_id = sp.id
+			}
 		}
 	}
 	if cfg.unknown_policy == .map_to_unk && !has_unk {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'map_to_unk requires an unk special token')
 	}
 
+	mut trie_nodes, mut trie_edges := build_compact_trie(vocab, specials, cfg.allow_special_in_input)!
 	mut vocab_copy := []string{len: vocab.len, cap: vocab.len}
 	for i := 0; i < vocab.len; i++ {
 		vocab_copy[i] = clone_str_owned(vocab[i])
@@ -360,6 +774,8 @@ pub fn new_tokenizer(cfg TokenizerConfig, vocab []string, specials []SpecialToke
 		digest:      digest
 		vocab:       vocab_copy
 		specials:    specials_copy
+		trie_nodes:  trie_nodes
+		trie_edges:  trie_edges
 		byte_base:   byte_base
 		unk_id:      unk_id
 		has_unk:     has_unk
@@ -459,23 +875,7 @@ pub fn (t &Tokenizer) encode_with_offsets(input_text string) !OffsetMap {
 	mut bpos := 0
 	mut cpos := 0
 	for bpos < input_text.len {
-		mut best_len := 0
-		mut best_id := TokenId(0)
-		if t.cfg.allow_special_in_input {
-			for sp in t.specials {
-				if sp.text.len > best_len && matches_at(input_text, bpos, sp.text) {
-					best_len = sp.text.len
-					best_id = sp.id
-				}
-			}
-		}
-		for i := 0; i < t.vocab.len; i++ {
-			v := t.vocab[i]
-			if v.len > best_len && matches_at(input_text, bpos, v) {
-				best_len = v.len
-				best_id = TokenId(i)
-			}
-		}
+		best_len, best_id := t.trie_longest_match(input_text, bpos)
 		if best_len > 0 {
 			if spans.len >= t.cfg.max_output_tokens {
 				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'output exceeds max_output_tokens')
@@ -622,6 +1022,12 @@ pub fn (mut t Tokenizer) destroy() {
 	}
 	if t.specials.cap > 0 {
 		unsafe { t.specials.free() }
+	}
+	if t.trie_nodes.cap > 0 {
+		unsafe { t.trie_nodes.free() }
+	}
+	if t.trie_edges.cap > 0 {
+		unsafe { t.trie_edges.free() }
 	}
 	t = Tokenizer{}
 }

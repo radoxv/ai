@@ -16,7 +16,7 @@ budget and stop-reason distinction, and conditioned deterministic sampling over
 - Honest boundary predicate: `guarantees_cross_hardware_determinism() == false`
 - `StopReason` (`.unset`, `.eos_token`, `.max_tokens`, `.stop_sequence`, `.canceled`, `.deadline_exceeded`, `.budget_exhausted`, `.provider_error`)
 - `SamplingStrategy` (`.unset`, `.greedy`, `.temperature_top_k`, `.temperature_top_p`, `.temperature_top_k_top_p`)
-- `SamplerConfig` (`validate() !`), `Sampler` (`new_sampler`, `sample_next`, `sample_with_mask`, `destroy`)
+- `SamplerConfig` (`validate() !`), `Sampler` (`new_sampler`, `clone`, `sample_next`, `sample_with_mask`, `destroy`)
 - `GenerationOptions` (`validate() !`)
 - `TokenChunk`, `NextLogitsFn`, `TokenGeneratorRef` (`validate() !`)
 - `LogitTableGenerator` (deterministic pure-V reference generator; `new_logit_table_generator`, `logit_table_generator_ref`, `destroy`)
@@ -25,6 +25,7 @@ budget and stop-reason distinction, and conditioned deterministic sampling over
 ## Invariants & Ownership
 
 - Rejects NaN/Inf logits, invalid temperature (`<= 0` in stochastic modes), invalid `top_p` (`<= 0` or `> 1`), and invalid `top_k`.
+- Stochastic `Sampler` selects top-k via a bounded `O(k)` min-heap (`O(V log k + k log k)`) and sorts full-vocabulary top-p candidates via bottom-up hybrid merge sort (cutoff 20) over reusable C-backed scratch buffers released idempotently in `Sampler.destroy()`, preserving exact normalized-probability ordering `(prob desc, id asc)` and PRNG cadence. Call `Sampler.destroy()` under both default GC and `-gc none`; use `Sampler.clone()` instead of shallow copies.
 - `sample_with_mask` never emits a token whose mask entry is `false` (fails closed if all entries are masked out).
 - `TokenStream.next` strictly distinguishes normal EOS/stop (`ok == false` with `stop_reason()`) from cancellation/deadline/provider errors.
 - Conditioned reproducibility holds only for the same seed, RNG algorithm, provider version, and hardware; cross-hardware determinism is explicitly not guaranteed.

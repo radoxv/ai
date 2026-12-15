@@ -6,7 +6,9 @@ import base.context as bctx
 import base.errors
 import base.resources
 import math
+import sync
 import tensor
+import time
 
 fn make_inf_manifest_into(artifact_bytes []u8, ins []models.TensorSpec, outs []models.TensorSpec) models.Manifest {
 	art_dig := ai.digest_bytes(artifact_bytes)
@@ -550,4 +552,832 @@ fn test_error_atomicity_nan_budget_cancel_and_closed() {
 		assert errors.category_of(err) == .closed
 		errors.destroy_error(err)
 	}
+}
+
+struct InfManualClock {
+mut:
+	now_ns u64
+}
+
+fn inf_manual_clock_now(user_data voidptr) u64 {
+	st := unsafe { &InfManualClock(user_data) }
+	return st.now_ns
+}
+
+struct AdvancingProviderState {
+mut:
+	clk        &InfManualClock = unsafe { nil }
+	advance_ns u64
+	calls      int
+}
+
+fn advancing_provider_run(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst tensor.TensorMutView[f64], opts InferenceOptions) ! {
+	_ = ctx
+	_ = inputs
+	_ = opts
+	mut st := unsafe { &AdvancingProviderState(self) }
+	st.calls++
+	if st.clk != unsafe { nil } {
+		st.clk.now_ns += st.advance_ns
+	}
+	if !dst.is_empty() && dst.rank() == 1 {
+		n := dst.shape().dim(0)!
+		for i := i64(0); i < n; i++ {
+			dst.set_1d(i, f64(i + 1))!
+		}
+	}
+}
+
+fn noop_finite_provider_run(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst tensor.TensorMutView[f64], opts InferenceOptions) ! {
+	_ = self
+	_ = ctx
+	_ = inputs
+	_ = dst
+	_ = opts
+}
+
+struct ConcurrentLeaseWorker {
+	sess   &Session = unsafe { nil }
+	x_view tensor.TensorView[f64]
+	iters  int
+mut:
+	budget    &resources.Budget = unsafe { nil }
+	wg        &sync.WaitGroup   = unsafe { nil }
+	ok_cnt    int
+	bud_cnt   int
+	other_err int
+}
+
+fn run_concurrent_lease_worker(arg voidptr) {
+	mut w := unsafe { &ConcurrentLeaseWorker(arg) }
+	defer {
+		w.wg.done()
+	}
+	ctx := bctx.background()
+	inp := bind_view('x', w.x_view) or { return }
+	inps := [inp]
+	defer {
+		unsafe { inps.free() }
+	}
+	for _ in 0 .. w.iters {
+		if mut out := w.sess.run_owned(&ctx, inps, mut w.budget) {
+			if out.reserved_bytes() == u64(1024 * 8) {
+				w.ok_cnt++
+			}
+			out.destroy()
+		} else {
+			if errors.code_of(err) == err_budget_exceeded {
+				w.bud_cnt++
+			} else {
+				w.other_err++
+			}
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_rm02_run_owned_lease_lifetime_and_zero_clone_finite_scan() ! {
+	artifact := [u8(7), 8, 9, 10]
+	defer {
+		unsafe { artifact.free() }
+	}
+	art_dig := ai.digest_bytes(artifact)
+	mut pol := make_inf_policy()
+	defer {
+		unsafe {
+			pol.allowed_licenses.free()
+			pol.allowed_quantizations.free()
+		}
+	}
+	in_shp := tensor.shape_1d(1)!
+	out_shp := tensor.shape_1d(1024)!
+	mut man := make_inf_manifest(artifact, in_shp, out_shp)
+	defer {
+		free_manifest_slices(mut man)
+	}
+	mut adv_st := AdvancingProviderState{}
+	pref := InferenceProviderRef{
+		self:                   voidptr(&adv_st)
+		run_fn:                 advancing_provider_run
+		loaded_artifact_digest: art_dig
+		descriptor:             make_inf_descriptor()
+	}
+	mut sess := new_session(man, artifact, pol, pref, make_inf_options())!
+	defer {
+		sess.destroy()
+	}
+	x_data := [1.0]
+	defer {
+		unsafe { x_data.free() }
+	}
+	mut x_t := tensor.from_slice(x_data, in_shp, .row_major)!
+	defer {
+		x_t.destroy()
+	}
+	inp := bind_view('x', x_t.as_view()!)!
+	inps := [inp]
+	defer {
+		unsafe { inps.free() }
+	}
+	ctx := bctx.background()
+
+	// Exact logical quota oracle: 1024 f64 == 8192 B, single-owner lease, zero double-charging.
+	mut budget := resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(8192)
+			hard: resources.finite_limit(8192)
+		}
+		max_active_leases: 4
+	})!
+	defer {
+		budget.destroy()
+	}
+	mut out1 := sess.run_owned(&ctx, inps, mut budget)!
+	assert out1.is_valid()
+	assert out1.bytes_used == u64(8192)
+	assert out1.reserved_bytes() == u64(8192)
+	assert budget.used() == u64(8192)
+	assert budget.active_leases() == u64(1)
+
+	// 2nd concurrent output must fail closed with 150708 while out1 lives.
+	if mut out_fail := sess.run_owned(&ctx, inps, mut budget) {
+		out_fail.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert budget.used() == u64(8192)
+
+	// Releasing out1 restores exact quota; double destroy() is idempotent.
+	out1.destroy()
+	assert !out1.is_valid()
+	assert out1.reserved_bytes() == u64(0)
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
+	out1.destroy()
+	assert budget.used() == u64(0)
+
+	mut out2 := sess.run_owned(&ctx, inps, mut budget)!
+	assert out2.reserved_bytes() == u64(8192)
+	assert budget.used() == u64(8192)
+	out2.destroy()
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
+
+	// Rollback on provider failure after partial write releases lease atomically.
+	dirty_ref := InferenceProviderRef{
+		self:                   voidptr(&adv_st)
+		run_fn:                 failing_dirty_provider_run
+		loaded_artifact_digest: art_dig
+		descriptor:             make_inf_descriptor()
+	}
+	mut dirty_sess := new_session(man, artifact, pol, dirty_ref, make_inf_options())!
+	defer {
+		dirty_sess.destroy()
+	}
+	if mut out_err := dirty_sess.run_owned(&ctx, inps, mut budget) {
+		out_err.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
+
+	// Empty output shape (0 bytes): succeeds without calling budget.acquire(0).
+	empty_shp := tensor.shape_2d(0, 4)!
+	mut man_empty := make_inf_manifest(artifact, in_shp, empty_shp)
+	defer {
+		free_manifest_slices(mut man_empty)
+	}
+	mut dummy := 1
+	noop_ref := InferenceProviderRef{
+		self:                   voidptr(&dummy)
+		run_fn:                 noop_finite_provider_run
+		loaded_artifact_digest: art_dig
+		descriptor:             make_inf_descriptor()
+	}
+	mut sess_empty := new_session(man_empty, artifact, pol, noop_ref, make_inf_options())!
+	defer {
+		sess_empty.destroy()
+	}
+	mut out_empty := sess_empty.run_owned(&ctx, inps, mut budget)!
+	assert out_empty.bytes_used == u64(0)
+	assert out_empty.reserved_bytes() == u64(0)
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
+	out_empty.destroy()
+
+	// Zero-clone finite_scan edge cases:
+	// 1) Rank-0 scalar finite & NaN.
+	sc_ok_data := [3.25]
+	defer {
+		unsafe { sc_ok_data.free() }
+	}
+	mut sc_ok := tensor.from_slice(sc_ok_data, tensor.scalar_shape(), .row_major)!
+	defer {
+		sc_ok.destroy()
+	}
+	check_view_finite(sc_ok.as_view()!, &ctx)!
+	sc_nan_data := [math.nan()]
+	defer {
+		unsafe { sc_nan_data.free() }
+	}
+	mut sc_nan := tensor.from_slice(sc_nan_data, tensor.scalar_shape(), .row_major)!
+	defer {
+		sc_nan.destroy()
+	}
+	if _ := check_view_finite(sc_nan.as_view()!, &ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// 2) Transposed 3D view with trailing NaN -> 150707 with 0 O(N) clone.
+	shp3 := tensor.shape_3d(4, 5, 6)!
+	mut t3 := tensor.zeros[f64](shp3, .row_major)!
+	defer {
+		t3.destroy()
+	}
+	mut t3_mv := t3.as_mut_view()!
+	t3_mv.set_3d(3, 4, 5, math.nan())!
+	axes3 := [2, 0, 1]
+	defer {
+		unsafe { axes3.free() }
+	}
+	t3_trans := t3.transpose(axes3)!
+	mut man3 := make_inf_manifest(artifact, t3_trans.shape(), in_shp)
+	defer {
+		free_manifest_slices(mut man3)
+	}
+	mut sess3 := new_session(man3, artifact, pol, noop_ref, make_inf_options())!
+	defer {
+		sess3.destroy()
+	}
+	inp3 := bind_view('x', t3_trans)!
+	inps3 := [inp3]
+	defer {
+		unsafe { inps3.free() }
+	}
+	if mut out3 := sess3.run_owned(&ctx, inps3, mut budget) {
+		out3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// 3) Transposed 4D view with trailing +Inf -> 150707.
+	shp4 := tensor.shape_4d(2, 3, 4, 5)!
+	mut t4 := tensor.zeros[f64](shp4, .row_major)!
+	defer {
+		t4.destroy()
+	}
+	axes4 := [3, 1, 2, 0]
+	defer {
+		unsafe { axes4.free() }
+	}
+	t4_trans_ok := t4.transpose(axes4)!
+	check_view_finite(t4_trans_ok, &ctx)!
+	mut t4_mv := t4.as_mut_view()!
+	idx4 := [1, 2, 3, 4]
+	defer {
+		unsafe { idx4.free() }
+	}
+	t4_mv.set(idx4, math.inf(1))!
+	t4_trans_bad := t4.transpose(axes4)!
+	if _ := check_view_finite(t4_trans_bad, &ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// 4) Negative-stride flipped view -> detects NaN without cloning.
+	flip_data := [1.0, 2.0, math.nan(), 4.0]
+	defer {
+		unsafe { flip_data.free() }
+	}
+	mut t_flip := tensor.from_slice(flip_data, tensor.shape_1d(4)!, .row_major)!
+	defer {
+		t_flip.destroy()
+	}
+	fv := t_flip.as_view()!.flip_axis(0)!
+	if _ := check_view_finite(fv, &ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// 5) Zero-stride broadcast view (1 -> 1000x1000x1000): O(1) scan without O(N) clone!
+	bc_ok_data := [2.5]
+	defer {
+		unsafe { bc_ok_data.free() }
+	}
+	mut t_bc_ok := tensor.from_slice(bc_ok_data, tensor.shape_1d(1)!, .row_major)!
+	defer {
+		t_bc_ok.destroy()
+	}
+	big_bc_shp := tensor.shape_3d(1000, 1000, 1000)!
+	bc_ok_v := t_bc_ok.as_view()!.broadcast_to(big_bc_shp)!
+	check_view_finite(bc_ok_v, &ctx)!
+	bc_nan_data := [math.nan()]
+	defer {
+		unsafe { bc_nan_data.free() }
+	}
+	mut t_bc_nan := tensor.from_slice(bc_nan_data, tensor.shape_1d(1)!, .row_major)!
+	defer {
+		t_bc_nan.destroy()
+	}
+	bc_nan_v := t_bc_nan.as_view()!.broadcast_to(big_bc_shp)!
+	if _ := check_view_finite(bc_nan_v, &ctx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// 6) Concurrent 2-session lease lifecycle on shared Budget (two distinct Session instances).
+	mut conc_sess_a := []Session{len: 1, cap: 1}
+	conc_sess_a[0] = new_session(man, artifact, pol, pref, make_inf_options())!
+	defer {
+		conc_sess_a[0].destroy()
+		unsafe { conc_sess_a.free() }
+	}
+	mut conc_sess_b := []Session{len: 1, cap: 1}
+	conc_sess_b[0] = new_session(man, artifact, pol, pref, make_inf_options())!
+	defer {
+		conc_sess_b[0].destroy()
+		unsafe { conc_sess_b.free() }
+	}
+	mut sb_box := []resources.Budget{len: 1, cap: 1}
+	sb_box[0] = resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(8192)
+			hard: resources.finite_limit(8192)
+		}
+		max_active_leases: 4
+	})!
+	defer {
+		sb_box[0].destroy()
+		unsafe { sb_box.free() }
+	}
+	mut wg_box := []sync.WaitGroup{len: 1, cap: 1}
+	wg_box[0].init()
+	wg_box[0].add(2)
+	defer {
+		unsafe { wg_box.free() }
+	}
+	mut workers := []ConcurrentLeaseWorker{len: 2, cap: 2}
+	defer {
+		unsafe { workers.free() }
+	}
+	workers[0] = ConcurrentLeaseWorker{
+		sess:   unsafe { &conc_sess_a[0] }
+		x_view: x_t.as_view()!
+		iters:  25
+		budget: unsafe { &sb_box[0] }
+		wg:     unsafe { &wg_box[0] }
+	}
+	workers[1] = ConcurrentLeaseWorker{
+		sess:   unsafe { &conc_sess_b[0] }
+		x_view: x_t.as_view()!
+		iters:  25
+		budget: unsafe { &sb_box[0] }
+		wg:     unsafe { &wg_box[0] }
+	}
+	t1 := spawn run_concurrent_lease_worker(voidptr(unsafe { &workers[0] }))
+	t2 := spawn run_concurrent_lease_worker(voidptr(unsafe { &workers[1] }))
+	wg_box[0].wait()
+	t1.wait()
+	t2.wait()
+	assert workers[0].other_err == 0 && workers[1].other_err == 0
+	assert workers[0].ok_cnt + workers[0].bud_cnt == 25
+	assert workers[1].ok_cnt + workers[1].bud_cnt == 25
+	assert workers[0].ok_cnt + workers[1].ok_cnt > 0
+	assert sb_box[0].used() == u64(0)
+	assert sb_box[0].active_leases() == u64(0)
+}
+
+fn test_rm03_run_timed_deadlines_precision_dtype_and_overflow() ! {
+	artifact := [u8(11), 12, 13, 14]
+	defer {
+		unsafe { artifact.free() }
+	}
+	art_dig := ai.digest_bytes(artifact)
+	mut pol := make_inf_policy()
+	defer {
+		unsafe {
+			pol.allowed_licenses.free()
+			pol.allowed_quantizations.free()
+		}
+	}
+	in_shp := tensor.shape_1d(2)!
+	out_shp := tensor.shape_1d(2)!
+	mut man := make_inf_manifest(artifact, in_shp, out_shp)
+	defer {
+		free_manifest_slices(mut man)
+	}
+	x_data := [1.0, 2.0]
+	defer {
+		unsafe { x_data.free() }
+	}
+	mut x_t := tensor.from_slice(x_data, in_shp, .row_major)!
+	defer {
+		x_t.destroy()
+	}
+	inp := bind_view('x', x_t.as_view()!)!
+	inps := [inp]
+	defer {
+		unsafe { inps.free() }
+	}
+	mut budget := make_inf_budget(4096)
+	defer {
+		budget.destroy()
+	}
+	ctx_opts := bctx.ContextOptions{
+		max_callbacks: 4
+		max_children:  4
+	}
+
+	// 1. Parent deadline 3 ms vs opts.timeout_ms = 10 ms + provider advancing 4 ms returning ok:
+	//    must fail with 150712 and leave sentinel dst untouched (and release lease on run_timed).
+	mut clk := InfManualClock{
+		now_ns: 1_000_000_000
+	}
+	clk_src := bctx.new_monotonic_source(inf_manual_clock_now, voidptr(&clk), 1)!
+	mut root_clk := bctx.background_with_clock(clk_src)!
+	defer {
+		root_clk.destroy()
+	}
+	mut parent_3ms, mut parent_cancel := bctx.with_timeout(mut root_clk, 3 * time.millisecond,
+		ctx_opts)!
+	defer {
+		parent_cancel.close()
+		parent_3ms.destroy()
+	}
+	mut adv_st := AdvancingProviderState{
+		clk:        &clk
+		advance_ns: u64(4) * u64(1_000_000)
+	}
+	adv_ref := InferenceProviderRef{
+		self:                   voidptr(&adv_st)
+		run_fn:                 advancing_provider_run
+		loaded_artifact_digest: art_dig
+		descriptor:             make_inf_descriptor()
+	}
+	opts_10ms := InferenceOptions{
+		batch_size:       1
+		precision:        .fp64_strict
+		fp_mode:          .strict
+		nan_policy:       .reject
+		max_memory_bytes: 1024 * 1024
+		timeout_ms:       10
+		device:           tensor.cpu_device()
+	}
+	mut sess_timed := new_session(man, artifact, pol, adv_ref, opts_10ms)!
+	defer {
+		sess_timed.destroy()
+	}
+	dst_sentinel := [77.0, 88.0]
+	defer {
+		unsafe { dst_sentinel.free() }
+	}
+	mut dst_t := tensor.from_slice(dst_sentinel, out_shp, .row_major)!
+	defer {
+		dst_t.destroy()
+	}
+	mut dst_mv := dst_t.as_mut_view()!
+	if _ := sess_timed.run_into_timed(mut parent_3ms, inps, mut dst_mv, mut budget, ctx_opts) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		assert errors.category_of(err) == .timeout
+		errors.destroy_error(err)
+	}
+	assert (dst_t.at_1d(0)!) == 77.0 && (dst_t.at_1d(1)!) == 88.0
+	assert budget.used() == u64(0)
+
+	// Fresh parent with 3 ms deadline tested via run_timed (must also roll back lease).
+	clk.now_ns = 2_000_000_000
+	mut parent_3ms_b, mut parent_cancel_b := bctx.with_timeout(mut root_clk, 3 * time.millisecond,
+		ctx_opts)!
+	defer {
+		parent_cancel_b.close()
+		parent_3ms_b.destroy()
+	}
+	if mut out_to := sess_timed.run_timed(mut parent_3ms_b, inps, mut budget, ctx_opts) {
+		out_to.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		assert errors.category_of(err) == .timeout
+		errors.destroy_error(err)
+	}
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
+
+	// 2. timeout_ms overflow rejected by InferenceOptions.validate() -> 150701.
+	bad_to_opts := InferenceOptions{
+		batch_size:       1
+		precision:        .fp64_strict
+		fp_mode:          .strict
+		nan_policy:       .reject
+		max_memory_bytes: 4096
+		timeout_ms:       max_timeout_ms + 1
+		device:           tensor.cpu_device()
+	}
+	if _ := bad_to_opts.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 3. Monotonic clock now_ns + timeout u64 overflow -> 150701; zero ContextOptions -> 150701.
+	clk.now_ns = max_u64 - u64(1_000_000)
+	if mut out_ov := sess_timed.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_ov.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	clk.now_ns = 3_000_000_000
+	if mut out_zopts := sess_timed.run_timed(mut root_clk, inps, mut budget, bctx.ContextOptions{}) {
+		out_zopts.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 4. Parent child slot exhaustion -> 150708.
+	mut tight_parent, mut tight_cancel := bctx.with_cancel(mut root_clk, bctx.ContextOptions{
+		max_callbacks: 1
+		max_children:  1
+	})!
+	defer {
+		tight_cancel.close()
+		tight_parent.destroy()
+	}
+	mut held_child, mut held_cancel := bctx.with_cancel(mut tight_parent, ctx_opts)!
+	defer {
+		held_cancel.close()
+		held_child.destroy()
+	}
+	if mut out_full := sess_timed.run_timed(mut tight_parent, inps, mut budget, ctx_opts) {
+		out_full.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_budget_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 5. Dtype, precision, and device negotiation -> 150706 with 0 provider iterations!
+	adv_st.calls = 0
+	adv_st.advance_ns = 0
+	f32_ins := [
+		models.TensorSpec{
+			name:         'x'
+			shape:        in_shp
+			dtype:        .f32
+			order:        .row_major
+			quantization: .fp64
+		},
+	]
+	defer {
+		unsafe { f32_ins.free() }
+	}
+	f64_outs := [
+		models.TensorSpec{
+			name:         'y'
+			shape:        out_shp
+			dtype:        .f64
+			order:        .row_major
+			quantization: .fp64
+		},
+	]
+	defer {
+		unsafe { f64_outs.free() }
+	}
+	man_f32 := make_inf_manifest_into(artifact, f32_ins, f64_outs)
+	mut sess_f32 := new_session(man_f32, artifact, pol, adv_ref, opts_10ms)!
+	defer {
+		sess_f32.destroy()
+	}
+	if mut out_f32 := sess_f32.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_f32.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dtype_mismatch
+		errors.destroy_error(err)
+	}
+	assert adv_st.calls == 0
+
+	// Output dtype mismatch (.f32) -> 150706 with 0 provider iterations.
+	f64_ins := [
+		models.TensorSpec{
+			name:         'x'
+			shape:        in_shp
+			dtype:        .f64
+			order:        .row_major
+			quantization: .fp64
+		},
+	]
+	defer {
+		unsafe { f64_ins.free() }
+	}
+	f32_outs := [
+		models.TensorSpec{
+			name:         'y'
+			shape:        out_shp
+			dtype:        .f32
+			order:        .row_major
+			quantization: .fp64
+		},
+	]
+	defer {
+		unsafe { f32_outs.free() }
+	}
+	man_out_f32 := make_inf_manifest_into(artifact, f64_ins, f32_outs)
+	mut sess_out_f32 := new_session(man_out_f32, artifact, pol, adv_ref, opts_10ms)!
+	defer {
+		sess_out_f32.destroy()
+	}
+	if mut out_of32 := sess_out_f32.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_of32.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dtype_mismatch
+		errors.destroy_error(err)
+	}
+	assert adv_st.calls == 0
+
+	// LinearModelProvider with .fp32_standard -> 150706.
+	w_shp := tensor.shape_2d(2, 2)!
+	w_eye_data := [1.0, 0.0, 0.0, 1.0]
+	defer {
+		unsafe { w_eye_data.free() }
+	}
+	mut w_t := tensor.from_slice(w_eye_data, w_shp, .row_major)!
+	defer {
+		w_t.destroy()
+	}
+	b_zero_data := [0.0, 0.0]
+	defer {
+		unsafe { b_zero_data.free() }
+	}
+	mut b_t := tensor.from_slice(b_zero_data, out_shp, .row_major)!
+	defer {
+		b_t.destroy()
+	}
+	mut lin_prov := new_linear_provider(w_t.as_view()!, b_t.as_view()!, art_dig, make_inf_descriptor())!
+	defer {
+		lin_prov.destroy()
+	}
+	fp32_opts := InferenceOptions{
+		batch_size:       1
+		precision:        .fp32_standard
+		fp_mode:          .strict
+		nan_policy:       .reject
+		max_memory_bytes: 1024 * 1024
+		timeout_ms:       5000
+		device:           tensor.cpu_device()
+	}
+	mut sess_fp32_prec := new_session(man, artifact, pol, linear_provider_ref(&lin_prov),
+		fp32_opts)!
+	defer {
+		sess_fp32_prec.destroy()
+	}
+	if mut out_fp32p := sess_fp32_prec.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_fp32p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dtype_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Custom provider with incompatible precision (.fp32_standard / .quantized_i8) rejected BEFORE compute (0 calls).
+	adv_st.calls = 0
+	mut sess_custom_fp32 := new_session(man, artifact, pol, adv_ref, fp32_opts)!
+	defer {
+		sess_custom_fp32.destroy()
+	}
+	if mut out_cfp32 := sess_custom_fp32.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_cfp32.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dtype_mismatch
+		errors.destroy_error(err)
+	}
+	assert adv_st.calls == 0
+
+	q8_opts := InferenceOptions{
+		...fp32_opts
+		precision: .quantized_i8
+	}
+	mut sess_custom_q8 := new_session(man, artifact, pol, adv_ref, q8_opts)!
+	defer {
+		sess_custom_q8.destroy()
+	}
+	if mut out_cq8 := sess_custom_q8.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_cq8.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dtype_mismatch
+		errors.destroy_error(err)
+	}
+	assert adv_st.calls == 0
+
+	// Session timeout shorter than parent deadline (session=2 ms vs parent=20 ms, provider advances 3 ms -> 150712).
+	clk.now_ns = 4_000_000_000
+	mut parent_20ms, mut cancel_20ms := bctx.with_timeout(mut root_clk, 20 * time.millisecond,
+		ctx_opts)!
+	defer {
+		cancel_20ms.close()
+		parent_20ms.destroy()
+	}
+	adv_st.advance_ns = u64(3) * u64(1_000_000)
+	opts_2ms := InferenceOptions{
+		...opts_10ms
+		timeout_ms: 2
+	}
+	mut sess_2ms := new_session(man, artifact, pol, adv_ref, opts_2ms)!
+	defer {
+		sess_2ms.destroy()
+	}
+	if mut out_2ms := sess_2ms.run_timed(mut parent_20ms, inps, mut budget, ctx_opts) {
+		out_2ms.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert budget.used() == u64(0)
+	adv_st.advance_ns = 0
+	adv_st.calls = 0
+
+	// Non-CPU device rejected with 150706 and 0 provider calls.
+	cuda_dev := tensor.new_device(.cuda, 0)!
+	gpu_opts := InferenceOptions{
+		batch_size:       1
+		precision:        .fp64_strict
+		fp_mode:          .strict
+		nan_policy:       .reject
+		max_memory_bytes: 1024 * 1024
+		timeout_ms:       5000
+		device:           cuda_dev
+	}
+	mut sess_gpu := new_session(man, artifact, pol, adv_ref, gpu_opts)!
+	defer {
+		sess_gpu.destroy()
+	}
+	if mut out_gpu := sess_gpu.run_timed(mut root_clk, inps, mut budget, ctx_opts) {
+		out_gpu.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_dtype_mismatch
+		errors.destroy_error(err)
+	}
+	assert adv_st.calls == 0
+
+	// 6. 1000 timed/canceled calls leave parent child slots and budget.used() completely invariant.
+	mut loop_parent, mut loop_cancel := bctx.with_cancel(mut root_clk, bctx.ContextOptions{
+		max_callbacks: 2
+		max_children:  2
+	})!
+	defer {
+		loop_cancel.close()
+		loop_parent.destroy()
+	}
+	mut sess_ok_timed := new_session(man, artifact, pol, linear_provider_ref(&lin_prov), opts_10ms)!
+	defer {
+		sess_ok_timed.destroy()
+	}
+	for _ in 0 .. 1000 {
+		mut o := sess_ok_timed.run_timed(mut loop_parent, inps, mut budget, ctx_opts)!
+		assert o.reserved_bytes() == u64(16)
+		o.destroy()
+	}
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
+	loop_cancel.cancel()
+	for _ in 0 .. 1000 {
+		if mut oc := sess_ok_timed.run_timed(mut loop_parent, inps, mut budget, ctx_opts) {
+			oc.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_canceled
+			errors.destroy_error(err)
+		}
+	}
+	assert budget.used() == u64(0)
+	assert budget.active_leases() == u64(0)
 }

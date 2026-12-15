@@ -5,6 +5,7 @@ import base.context as bctx
 import base.errors
 import codec.json
 import drift_v
+import math
 import x.json2
 
 fn drift_exact_scorer(self voidptr, ctx &bctx.Context, ex eval.Example, output string) !eval.ScoreOutcome {
@@ -482,6 +483,80 @@ fn run_ai_eval_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			bool_out = dst[0] == 0x5a && dst[1] == 0x5b && dst[2] == 0x5c
 		}
+		'eval_wer_zero_config' {
+			if _ := (eval.WerConfig{}).validate() {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'eval_wer_empty_ref' {
+			rej_cfg := eval.WerConfig{
+				norm_mode:        .none
+				word_split:       .ascii_whitespace
+				unicode_profile:  .u16_0
+				empty_ref_policy: .reject
+				max_input_bytes:  1024
+				max_tokens:       64
+			}
+			mut rejected_empty := false
+			if _ := eval.compute_wer('', 'word', rej_cfg) {
+				rejected_empty = false
+			} else {
+				rejected_empty = errors.code_of(err) == eval.err_invalid_input
+				errors.destroy_error(err)
+			}
+			one_cfg := eval.WerConfig{
+				...rej_cfg
+				empty_ref_policy: .zero_if_both_empty_else_one
+			}
+			r_mis := eval.compute_wer('', 'two words', one_cfg)!
+			r_zero := eval.compute_wer('', '', one_cfg)!
+			int_out = i64(math.round(r_mis.rate * 1000.0))
+			bool_out = rejected_empty && math.is_finite(r_mis.rate) && r_mis.empty_ref_mismatch
+			bool_sec = r_zero.rate == 0.0 && !r_zero.empty_ref_mismatch
+		}
+		'eval_cer_grapheme_emoji' {
+			g_cfg := eval.CerConfig{
+				norm_mode:        .none
+				char_unit:        .graphemes
+				unicode_profile:  .u16_0
+				empty_ref_policy: .zero_if_both_empty_else_one
+				max_input_bytes:  1024
+				max_units:        128
+			}
+			fam := eval.compute_cer('👨‍👩‍👧‍👦!', '😀!', g_cfg)!
+			comb := eval.compute_cer('e\u0301a', 'e\u0301b', g_cfg)!
+			int_out = i64(math.round(fam.rate * 1000.0))
+			int_sec = i64(fam.counts.ref_len)
+			bool_out = fam.counts.substitutions == 1 && comb.counts.ref_len == 2
+				&& comb.counts.substitutions == 1
+		}
+		'eval_wer_corpus_micro' {
+			w_cfg := eval.WerConfig{
+				norm_mode:        .nfc_ascii_lower
+				word_split:       .ascii_whitespace
+				unicode_profile:  .u16_0
+				empty_ref_policy: .zero_if_both_empty_else_one
+				max_input_bytes:  1024
+				max_tokens:       128
+			}
+			refs := ['one', 'a b c d e f g h i']
+			defer {
+				unsafe { (&array(&refs)).free() }
+			}
+			hyps := ['two', 'a b c d e f g h i']
+			defer {
+				unsafe { (&array(&hyps)).free() }
+			}
+			corp := eval.compute_corpus_wer(refs, hyps, w_cfg)!
+			int_out = i64(math.round(corp.rate * 1000.0))
+			int_sec = i64(corp.total_ref_units)
+			bool_out = corp.total_edits == u64(1) && corp.pair_count == 2
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -531,6 +606,10 @@ fn test_ai_eval_contract() ! {
 		'riskweir-neutral-jsonl-rejects-unpinned-digest',
 		'riskweir-neutral-jsonl-rejects-duplicate-unit-id',
 		'riskweir-neutral-jsonl-into-short-buffer-preserves-dst',
+		'zero-wer-config-fails-closed',
+		'empty-ref-policy-returns-finite-rate-or-rejects',
+		'cer-grapheme-mode-treats-zwj-emoji-and-combining-as-single-units',
+		'corpus-wer-micro-averages-total-edits-over-total-ref-units',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'ai-eval'

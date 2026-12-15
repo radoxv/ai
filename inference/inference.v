@@ -60,7 +60,9 @@ mut:
 	initialized bool
 }
 
-// TensorOutput owns the output tensor produced by Session.run along with execution metadata.
+// TensorOutput owns the output tensor produced by Session.run / Session.run_owned
+// along with execution metadata and, for run_owned / run_timed, the single-owner
+// budget Lease kept alive until destroy().
 pub struct TensorOutput {
 pub:
 	model_ref  models.ModelRef
@@ -68,6 +70,8 @@ pub:
 mut:
 	initialized bool
 	data        tensor.Tensor[f64]
+	lease       resources.Lease
+	has_lease   bool
 }
 
 // ProviderRunFn executes tensor inference into a caller-allocated TensorMutView[f64].
@@ -144,74 +148,7 @@ fn clone_tensor_spec_owned(sp models.TensorSpec) models.TensorSpec {
 	}
 }
 
-fn view_all_finite(v tensor.TensorView[f64]) !bool {
-	if !v.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized tensor view')
-	}
-	if v.is_empty() {
-		return true
-	}
-	if v.is_c_contiguous() {
-		mv := v.as_memory_view() or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to inspect contiguous view')
-		}
-		n := mv.len()
-		for i := 0; i < n; i++ {
-			val := mv.at(i) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_invalid_input, .invalid_input, 'failed to read tensor element')
-			}
-			if !math.is_finite(val) {
-				return false
-			}
-		}
-		return true
-	}
-	rank := v.rank()
-	if rank == 1 {
-		d0 := v.shape().dim(0)!
-		for i := i64(0); i < d0; i++ {
-			if !math.is_finite(v.at_1d(i)!) {
-				return false
-			}
-		}
-		return true
-	}
-	if rank == 2 {
-		d0 := v.shape().dim(0)!
-		d1 := v.shape().dim(1)!
-		for i := i64(0); i < d0; i++ {
-			for j := i64(0); j < d1; j++ {
-				if !math.is_finite(v.at_2d(i, j)!) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	mut o_arr := []tensor.Tensor[f64]{len: 1, cap: 1}
-	o_arr[0] = v.clone(.row_major) or {
-		unsafe { o_arr.free() }
-		errors.destroy_error(err)
-		return errors.new_literal(err_invalid_input, .invalid_input, 'failed to clone strided view for finiteness check')
-	}
-	if ov := o_arr[0].as_view() {
-		if res := view_all_finite(ov) {
-			o_arr[0].destroy()
-			unsafe { o_arr.free() }
-			return res
-		} else {
-			o_arr[0].destroy()
-			unsafe { o_arr.free() }
-			return err
-		}
-	} else {
-		o_arr[0].destroy()
-		unsafe { o_arr.free() }
-		return err
-	}
-}
+const linear_ctx_check_mask = u64(1023)
 
 fn linear_run_fn(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst tensor.TensorMutView[f64], opts InferenceOptions) ! {
 	if self == unsafe { nil } {
@@ -222,6 +159,9 @@ fn linear_run_fn(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst 
 		return errors.new_literal(err_uninitialized, .invalid_input, 'linear provider not initialized')
 	}
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	if opts.precision != .fp64_strict || !opts.device.is_cpu() {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'linear provider requires cpu fp64_strict precision')
+	}
 	if inputs.len != 1 || !inputs[0].is_valid() {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'linear provider requires 1 valid input')
 	}
@@ -229,23 +169,30 @@ fn linear_run_fn(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst 
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid destination tensor view')
 	}
 	x := inputs[0].view
+	if x.dtype() != .f64 || !x.device().is_cpu() || dst.dtype() != .f64 || !dst.device().is_cpu() {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'linear provider requires cpu f64 input and destination tensors')
+	}
 	if opts.nan_policy == .reject {
-		if !view_all_finite(x)! {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input element')
-		}
+		check_view_finite(x, ctx)!
 	}
 	wv := p.weights.as_view()!
 	bv := p.bias.as_view()!
 	out_dim := wv.shape().dim(0)!
 	in_dim := wv.shape().dim(1)!
+	mut ops := u64(0)
 	if x.rank() == 1 {
 		if x.shape().dim(0)! != in_dim || dst.rank() != 1 || dst.shape().dim(0)! != out_dim {
 			return errors.new_literal(err_shape_mismatch, .invalid_input, 'linear 1d shape mismatch')
 		}
 		for i := i64(0); i < out_dim; i++ {
+			ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 			mut acc := bv.at_1d(i)!
 			for j := i64(0); j < in_dim; j++ {
+				if ops > 0 && (ops & linear_ctx_check_mask) == 0 {
+					ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+				}
 				acc += wv.at_2d(i, j)! * x.at_1d(j)!
+				ops++
 			}
 			if opts.nan_policy == .reject && !math.is_finite(acc) {
 				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite linear output')
@@ -262,9 +209,14 @@ fn linear_run_fn(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst 
 		}
 		for b := i64(0); b < batch; b++ {
 			for i := i64(0); i < out_dim; i++ {
+				ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 				mut acc := bv.at_1d(i)!
 				for j := i64(0); j < in_dim; j++ {
+					if ops > 0 && (ops & linear_ctx_check_mask) == 0 {
+						ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+					}
 					acc += wv.at_2d(i, j)! * x.at_2d(b, j)!
+					ops++
 				}
 				if opts.nan_policy == .reject && !math.is_finite(acc) {
 					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite linear output')
@@ -281,7 +233,7 @@ fn linear_run_fn(self voidptr, ctx &bctx.Context, inputs []TensorInput, mut dst 
 pub fn (o InferenceOptions) validate() ! {
 	if o.batch_size <= 0 || o.precision == .unset || o.fp_mode == .unset
 		|| o.nan_policy == .unset || o.max_memory_bytes == 0 || o.timeout_ms == 0
-		|| !o.device.is_valid() {
+		|| o.timeout_ms > max_timeout_ms || !o.device.is_valid() {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid inference options')
 	}
 }
@@ -316,7 +268,16 @@ pub fn (o &TensorOutput) view() !tensor.TensorView[f64] {
 	return o.data.as_view()
 }
 
-// destroy releases TensorOutput's owned tensor and ModelRef idempotently under -gc none.
+// reserved_bytes returns the logical byte quota currently held by TensorOutput's
+// budget Lease (0 when uninitialized, released, empty-output, or produced by run()).
+pub fn (o &TensorOutput) reserved_bytes() u64 {
+	if !o.initialized || !o.has_lease {
+		return 0
+	}
+	return o.lease.amount()
+}
+
+// destroy releases TensorOutput's owned tensor, ModelRef, and budget Lease idempotently under -gc none.
 pub fn (mut o TensorOutput) destroy() {
 	if !o.initialized {
 		return
@@ -324,6 +285,11 @@ pub fn (mut o TensorOutput) destroy() {
 	o.initialized = false
 	o.data.destroy()
 	o.model_ref.destroy()
+	if o.has_lease {
+		o.has_lease = false
+		o.lease.release()
+	}
+	o = TensorOutput{}
 }
 
 // validate checks that InferenceProviderRef has non-nil function pointer and valid descriptor.
@@ -359,9 +325,8 @@ pub fn new_linear_provider(weights tensor.TensorView[f64], bias tensor.TensorVie
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid provider descriptor')
 	}
-	if !view_all_finite(weights)! || !view_all_finite(bias)! {
-		return errors.new_literal(err_nan_or_inf, .invalid_input, 'weights and bias must be finite')
-	}
+	check_view_finite(weights, unsafe { nil })!
+	check_view_finite(bias, unsafe { nil })!
 	mut w_arr := []tensor.Tensor[f64]{len: 1, cap: 1}
 	w_arr[0] = weights.clone(.row_major) or {
 		unsafe { w_arr.free() }
@@ -479,13 +444,15 @@ fn run_provider_to_scratch(s &Session, ctx &bctx.Context, inputs []TensorInput, 
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'failed to view scratch output')
 	}
+	// Recheck deadline/cancellation immediately before invoking provider.
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	s.provider.run_fn(s.provider.self, ctx, inputs, mut scratch_mv, s.opts)!
 	if s.opts.nan_policy == .reject {
 		sv := scratch.as_view()!
-		if !view_all_finite(sv)! {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite provider output')
-		}
+		check_view_finite(sv, ctx)!
 	}
+	// Pre-commit deadline/cancellation recheck immediately before mutating caller dst.
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	scratch.copy_into(mut dst, .forbid_overlap) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'failed to copy output to dst')
@@ -500,6 +467,18 @@ fn validate_run_inputs(s &Session, ctx &bctx.Context, inputs []TensorInput) !u64
 		return errors.new_literal(err_closed, .closed, 'session is closed')
 	}
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
+	if !s.opts.device.is_cpu() {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'inference session requires cpu device')
+	}
+	if s.opts.precision == .quantized_i8 && !s.provider.descriptor.capabilities.supports_quantized {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'provider does not support quantized_i8 precision')
+	}
+	if s.opts.precision == .fp32_standard && s.model_ref.quantization == .fp64 {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'fp32_standard precision incompatible with fp64 model session')
+	}
+	if s.output_spec.dtype != .f64 || s.output_spec.order == .unset {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'output tensor spec requires f64 dtype and explicit order')
+	}
 	if inputs.len != s.input_specs.len {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'input count does not match manifest')
 	}
@@ -509,10 +488,12 @@ fn validate_run_inputs(s &Session, ctx &bctx.Context, inputs []TensorInput) !u64
 		if !inp.is_valid() || inp.name != spec.name || !inp.view.shape().equals(spec.shape) {
 			return errors.new_literal(err_shape_mismatch, .invalid_input, 'input name or shape mismatch')
 		}
+		if spec.dtype != .f64 || inp.view.dtype() != .f64 || spec.order == .unset
+			|| !inp.view.device().equals(s.opts.device) {
+			return errors.new_literal(err_dtype_mismatch, .invalid_input, 'input tensor dtype, order, or device mismatch')
+		}
 		if s.opts.nan_policy == .reject {
-			if !view_all_finite(inp.view)! {
-				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input element')
-			}
+			check_view_finite(inp.view, ctx)!
 		}
 	}
 	out_bytes := memory.checked_mul_u64(s.output_spec.shape.numel(), u64(8)) or {
@@ -545,13 +526,14 @@ fn run_provider_direct(s &Session, ctx &bctx.Context, inputs []TensorInput, mut 
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'failed to view output tensor')
 	}
+	// Recheck deadline/cancellation immediately before invoking provider.
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	s.provider.run_fn(s.provider.self, ctx, inputs, mut out_mv, s.opts)!
 	if s.opts.nan_policy == .reject {
 		ov := out_tensor.as_view()!
-		if !view_all_finite(ov)! {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite provider output')
-		}
+		check_view_finite(ov, ctx)!
 	}
+	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 }
 
 // run_into validates inputs against manifest specs, enforces budget, and writes output into dst.
@@ -559,6 +541,9 @@ pub fn (s &Session) run_into(ctx &bctx.Context, inputs []TensorInput, mut dst te
 	out_bytes := validate_run_inputs(s, ctx, inputs)!
 	if !dst.is_valid() || !dst.shape().equals(s.output_spec.shape) {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'destination tensor shape mismatch')
+	}
+	if dst.dtype() != s.output_spec.dtype || !dst.device().equals(s.opts.device) {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'destination tensor dtype or device mismatch')
 	}
 	mut has_lease := false
 	mut lease := resources.Lease{}
@@ -588,8 +573,7 @@ pub fn (s &Session) run_into(ctx &bctx.Context, inputs []TensorInput, mut dst te
 	}
 }
 
-// run validates inputs, enforces budget, allocates output tensor once, and returns an owned TensorOutput.
-pub fn (s &Session) run(ctx &bctx.Context, inputs []TensorInput, mut budget resources.Budget) !TensorOutput {
+fn (s &Session) run_alloc_impl(ctx &bctx.Context, inputs []TensorInput, mut budget resources.Budget, retain_lease bool) !TensorOutput {
 	out_bytes := validate_run_inputs(s, ctx, inputs)!
 	mut has_lease := false
 	mut lease := resources.Lease{}
@@ -597,6 +581,7 @@ pub fn (s &Session) run(ctx &bctx.Context, inputs []TensorInput, mut budget reso
 		lease = acquire_output_lease_raw(out_bytes, mut budget)!
 		has_lease = true
 	}
+	// Single-owner logical quota (numel * 8): allocate with tensor.zeros, never zeros_with_budget.
 	mut out_tensor := tensor.zeros[f64](s.output_spec.shape, s.output_spec.order) or {
 		if has_lease {
 			lease.release()
@@ -604,14 +589,20 @@ pub fn (s &Session) run(ctx &bctx.Context, inputs []TensorInput, mut budget reso
 		return err
 	}
 	if _ := run_provider_direct(s, ctx, inputs, mut out_tensor) {
-		if has_lease {
-			lease.release()
+		if !retain_lease {
+			if has_lease {
+				lease.release()
+				has_lease = false
+				lease = resources.Lease{}
+			}
 		}
 		return TensorOutput{
 			model_ref:   s.model_ref.clone()
 			bytes_used:  out_bytes
 			initialized: true
 			data:        out_tensor
+			lease:       lease
+			has_lease:   has_lease
 		}
 	} else {
 		out_tensor.destroy()
@@ -620,6 +611,19 @@ pub fn (s &Session) run(ctx &bctx.Context, inputs []TensorInput, mut budget reso
 		}
 		return err
 	}
+}
+
+// run validates inputs, enforces budget during execution, allocates output tensor once,
+// and returns an owned TensorOutput after releasing the transient execution lease.
+pub fn (s &Session) run(ctx &bctx.Context, inputs []TensorInput, mut budget resources.Budget) !TensorOutput {
+	return s.run_alloc_impl(ctx, inputs, mut budget, false)
+}
+
+// run_owned validates inputs, acquires a single-owner logical budget Lease (numel * 8),
+// allocates the output tensor once via tensor.zeros, and transfers the Lease to the
+// returned TensorOutput so the quota stays reserved until TensorOutput.destroy().
+pub fn (s &Session) run_owned(ctx &bctx.Context, inputs []TensorInput, mut budget resources.Budget) !TensorOutput {
+	return s.run_alloc_impl(ctx, inputs, mut budget, true)
 }
 
 // close marks Session closed so subsequent run calls fail closed.

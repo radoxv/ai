@@ -62,12 +62,25 @@ pub:
 	repetition_penalty f64
 }
 
+struct SamplerScratch {
+mut:
+	buf_idxs  &int = unsafe { nil }
+	buf_probs &f64 = unsafe { nil }
+	buf_zs    &f64 = unsafe { nil }
+	tmp_idxs  &int = unsafe { nil }
+	tmp_probs &f64 = unsafe { nil }
+	buf_cap   int
+	zs_cap    int
+	merge_cap int
+}
+
 // Sampler selects next tokens from logit vectors using conditioned deterministic PRNG state.
 pub struct Sampler {
 mut:
-	initialized bool
-	cfg         SamplerConfig
-	rng         random.Rng
+	initialized    bool
+	cfg            SamplerConfig
+	rng            random.Rng
+	scratch_handle uint
 }
 
 // GenerationOptions configures token/time ceilings, stop criteria, and sampler parameters.
@@ -169,19 +182,321 @@ fn bytes_contains_str(hay []u8, needle string) bool {
 	return false
 }
 
-fn sort_candidates_desc(mut idxs []int, mut probs []f64) {
-	n := idxs.len
-	for i := 1; i < n; i++ {
-		key_p := probs[i]
-		key_id := idxs[i]
-		mut j := i - 1
-		for j >= 0 && (probs[j] < key_p || (probs[j] == key_p && idxs[j] > key_id)) {
-			probs[j + 1] = probs[j]
-			idxs[j + 1] = idxs[j]
-			j--
+const merge_insertion_cutoff = 20
+
+@[inline]
+fn candidate_is_worse(p_a f64, id_a int, p_b f64, id_b int) bool {
+	return p_a < p_b || (p_a == p_b && id_a > id_b)
+}
+
+@[inline]
+fn candidate_is_better_or_eq(p_a f64, id_a int, p_b f64, id_b int) bool {
+	return p_a > p_b || (p_a == p_b && id_a <= id_b)
+}
+
+fn c_calloc_checked(count int, elem_size int) !voidptr {
+	if count <= 0 || elem_size <= 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid scratch allocation size')
+	}
+	if u64(count) > max_u64 / u64(elem_size) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'scratch allocation overflow')
+	}
+	ptr := unsafe { C.calloc(uint(count), uint(elem_size)) }
+	if ptr == unsafe { nil } {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'scratch allocation failed')
+	}
+	return ptr
+}
+
+fn (mut sc SamplerScratch) free_buffers() {
+	unsafe {
+		if sc.buf_idxs != nil {
+			C.free(sc.buf_idxs)
+			sc.buf_idxs = nil
 		}
-		probs[j + 1] = key_p
-		idxs[j + 1] = key_id
+		if sc.buf_probs != nil {
+			C.free(sc.buf_probs)
+			sc.buf_probs = nil
+		}
+		if sc.buf_zs != nil {
+			C.free(sc.buf_zs)
+			sc.buf_zs = nil
+		}
+		if sc.tmp_idxs != nil {
+			C.free(sc.tmp_idxs)
+			sc.tmp_idxs = nil
+		}
+		if sc.tmp_probs != nil {
+			C.free(sc.tmp_probs)
+			sc.tmp_probs = nil
+		}
+	}
+	sc.buf_cap = 0
+	sc.zs_cap = 0
+	sc.merge_cap = 0
+}
+
+fn (mut sc SamplerScratch) ensure_primary(needed int) ! {
+	if sc.buf_cap >= needed {
+		return
+	}
+	new_idxs := c_calloc_checked(needed, int(sizeof(int)))!
+	new_probs := c_calloc_checked(needed, int(sizeof(f64))) or {
+		unsafe { C.free(new_idxs) }
+		return err
+	}
+	unsafe {
+		if sc.buf_idxs != nil {
+			C.free(sc.buf_idxs)
+		}
+		if sc.buf_probs != nil {
+			C.free(sc.buf_probs)
+		}
+		sc.buf_idxs = &int(new_idxs)
+		sc.buf_probs = &f64(new_probs)
+	}
+	sc.buf_cap = needed
+}
+
+fn (mut sc SamplerScratch) ensure_topk(needed int) ! {
+	sc.ensure_primary(needed)!
+	if sc.zs_cap >= needed {
+		return
+	}
+	new_zs := c_calloc_checked(needed, int(sizeof(f64)))!
+	unsafe {
+		if sc.buf_zs != nil {
+			C.free(sc.buf_zs)
+		}
+		sc.buf_zs = &f64(new_zs)
+	}
+	sc.zs_cap = needed
+}
+
+fn (mut sc SamplerScratch) ensure_merge(needed int) ! {
+	sc.ensure_primary(needed)!
+	if sc.merge_cap >= needed {
+		return
+	}
+	new_tidxs := c_calloc_checked(needed, int(sizeof(int)))!
+	new_tprobs := c_calloc_checked(needed, int(sizeof(f64))) or {
+		unsafe { C.free(new_tidxs) }
+		return err
+	}
+	unsafe {
+		if sc.tmp_idxs != nil {
+			C.free(sc.tmp_idxs)
+		}
+		if sc.tmp_probs != nil {
+			C.free(sc.tmp_probs)
+		}
+		sc.tmp_idxs = &int(new_tidxs)
+		sc.tmp_probs = &f64(new_tprobs)
+	}
+	sc.merge_cap = needed
+}
+
+fn (mut sc SamplerScratch) heap_sift_up(start int) {
+	mut cur := start
+	for cur > 0 {
+		parent := (cur - 1) / 2
+		unsafe {
+			if candidate_is_worse(sc.buf_probs[cur], sc.buf_idxs[cur], sc.buf_probs[parent],
+				sc.buf_idxs[parent]) {
+				ti := sc.buf_idxs[cur]
+				tp := sc.buf_probs[cur]
+				tz := sc.buf_zs[cur]
+				sc.buf_idxs[cur] = sc.buf_idxs[parent]
+				sc.buf_probs[cur] = sc.buf_probs[parent]
+				sc.buf_zs[cur] = sc.buf_zs[parent]
+				sc.buf_idxs[parent] = ti
+				sc.buf_probs[parent] = tp
+				sc.buf_zs[parent] = tz
+				cur = parent
+			} else {
+				break
+			}
+		}
+	}
+}
+
+fn (mut sc SamplerScratch) heap_sift_down(start int, size int) {
+	mut cur := start
+	for {
+		left := cur * 2 + 1
+		if left >= size {
+			break
+		}
+		mut worst := left
+		right := left + 1
+		unsafe {
+			if right < size
+				&& candidate_is_worse(sc.buf_probs[right], sc.buf_idxs[right], sc.buf_probs[left], sc.buf_idxs[left]) {
+				worst = right
+			}
+			if candidate_is_worse(sc.buf_probs[worst], sc.buf_idxs[worst], sc.buf_probs[cur],
+				sc.buf_idxs[cur]) {
+				ti := sc.buf_idxs[cur]
+				tp := sc.buf_probs[cur]
+				tz := sc.buf_zs[cur]
+				sc.buf_idxs[cur] = sc.buf_idxs[worst]
+				sc.buf_probs[cur] = sc.buf_probs[worst]
+				sc.buf_zs[cur] = sc.buf_zs[worst]
+				sc.buf_idxs[worst] = ti
+				sc.buf_probs[worst] = tp
+				sc.buf_zs[worst] = tz
+				cur = worst
+			} else {
+				break
+			}
+		}
+	}
+}
+
+fn (mut sc SamplerScratch) insertion_sort_range_desc(lo int, hi int) {
+	unsafe {
+		for i := lo + 1; i < hi; i++ {
+			key_p := sc.buf_probs[i]
+			key_id := sc.buf_idxs[i]
+			mut j := i - 1
+			for j >= lo
+				&& (sc.buf_probs[j] < key_p || (sc.buf_probs[j] == key_p && sc.buf_idxs[j] > key_id)) {
+				sc.buf_probs[j + 1] = sc.buf_probs[j]
+				sc.buf_idxs[j + 1] = sc.buf_idxs[j]
+				j--
+			}
+			sc.buf_probs[j + 1] = key_p
+			sc.buf_idxs[j + 1] = key_id
+		}
+	}
+}
+
+fn (mut sc SamplerScratch) merge_runs_primary_to_tmp(left int, mid int, right int) {
+	unsafe {
+		if mid >= right
+			|| candidate_is_better_or_eq(sc.buf_probs[mid - 1], sc.buf_idxs[mid - 1], sc.buf_probs[mid], sc.buf_idxs[mid]) {
+			for k := left; k < right; k++ {
+				sc.tmp_idxs[k] = sc.buf_idxs[k]
+				sc.tmp_probs[k] = sc.buf_probs[k]
+			}
+			return
+		}
+		mut a := left
+		mut b := mid
+		mut out := left
+		for a < mid && b < right {
+			if candidate_is_better_or_eq(sc.buf_probs[a], sc.buf_idxs[a], sc.buf_probs[b],
+				sc.buf_idxs[b]) {
+				sc.tmp_idxs[out] = sc.buf_idxs[a]
+				sc.tmp_probs[out] = sc.buf_probs[a]
+				a++
+			} else {
+				sc.tmp_idxs[out] = sc.buf_idxs[b]
+				sc.tmp_probs[out] = sc.buf_probs[b]
+				b++
+			}
+			out++
+		}
+		for a < mid {
+			sc.tmp_idxs[out] = sc.buf_idxs[a]
+			sc.tmp_probs[out] = sc.buf_probs[a]
+			a++
+			out++
+		}
+		for b < right {
+			sc.tmp_idxs[out] = sc.buf_idxs[b]
+			sc.tmp_probs[out] = sc.buf_probs[b]
+			b++
+			out++
+		}
+	}
+}
+
+fn (mut sc SamplerScratch) merge_runs_tmp_to_primary(left int, mid int, right int) {
+	unsafe {
+		if mid >= right
+			|| candidate_is_better_or_eq(sc.tmp_probs[mid - 1], sc.tmp_idxs[mid - 1], sc.tmp_probs[mid], sc.tmp_idxs[mid]) {
+			for k := left; k < right; k++ {
+				sc.buf_idxs[k] = sc.tmp_idxs[k]
+				sc.buf_probs[k] = sc.tmp_probs[k]
+			}
+			return
+		}
+		mut a := left
+		mut b := mid
+		mut out := left
+		for a < mid && b < right {
+			if candidate_is_better_or_eq(sc.tmp_probs[a], sc.tmp_idxs[a], sc.tmp_probs[b],
+				sc.tmp_idxs[b]) {
+				sc.buf_idxs[out] = sc.tmp_idxs[a]
+				sc.buf_probs[out] = sc.tmp_probs[a]
+				a++
+			} else {
+				sc.buf_idxs[out] = sc.tmp_idxs[b]
+				sc.buf_probs[out] = sc.tmp_probs[b]
+				b++
+			}
+			out++
+		}
+		for a < mid {
+			sc.buf_idxs[out] = sc.tmp_idxs[a]
+			sc.buf_probs[out] = sc.tmp_probs[a]
+			a++
+			out++
+		}
+		for b < right {
+			sc.buf_idxs[out] = sc.tmp_idxs[b]
+			sc.buf_probs[out] = sc.tmp_probs[b]
+			b++
+			out++
+		}
+	}
+}
+
+// sort_candidates_desc sorts [0..n) by (prob desc, id asc) using bottom-up merge sort
+// with insertion-sort cutoff and reusable SamplerScratch buffers (O(n log n) worst case).
+fn (mut sc SamplerScratch) sort_candidates_desc(n int) {
+	if n <= 1 {
+		return
+	}
+	mut lo := 0
+	for lo < n {
+		rem := n - lo
+		hi := if rem > merge_insertion_cutoff { lo + merge_insertion_cutoff } else { n }
+		sc.insertion_sort_range_desc(lo, hi)
+		lo = hi
+	}
+	if n <= merge_insertion_cutoff {
+		return
+	}
+	mut width := merge_insertion_cutoff
+	mut src_primary := true
+	for width < n {
+		mut left := 0
+		for left < n {
+			rem := n - left
+			mid := if rem > width { left + width } else { n }
+			right := if rem > width && rem - width > width { mid + width } else { n }
+			if src_primary {
+				sc.merge_runs_primary_to_tmp(left, mid, right)
+			} else {
+				sc.merge_runs_tmp_to_primary(left, mid, right)
+			}
+			left = right
+		}
+		src_primary = !src_primary
+		if width > max_int / 2 {
+			break
+		}
+		width *= 2
+	}
+	if !src_primary {
+		unsafe {
+			for i := 0; i < n; i++ {
+				sc.buf_idxs[i] = sc.tmp_idxs[i]
+				sc.buf_probs[i] = sc.tmp_probs[i]
+			}
+		}
 	}
 }
 
@@ -221,50 +536,137 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 		}
 		return tokenizer.TokenId(best_idx)
 	}
-	mut idxs := []int{len: allowed_count, cap: allowed_count}
-	mut probs := []f64{len: allowed_count, cap: allowed_count}
-	defer {
-		unsafe {
-			idxs.free()
-			probs.free()
+	if s.scratch_handle == 0 {
+		raw := c_calloc_checked(1, int(sizeof(SamplerScratch)))!
+		s.scratch_handle = uint(raw)
+	}
+	mut sc := unsafe { &SamplerScratch(voidptr(s.scratch_handle)) }
+	temp := s.cfg.temperature
+	use_topk_heap := s.cfg.strategy in [.temperature_top_k, .temperature_top_k_top_p]
+		&& s.cfg.top_k < allowed_count
+	mut keep := 0
+	if use_topk_heap {
+		top_k := s.cfg.top_k
+		sc.ensure_topk(top_k)!
+		mut max_z := 0.0
+		mut seen_any := false
+		for i := 0; i < logits.len; i++ {
+			if has_mask && !allowed[i] {
+				continue
+			}
+			z := logits[i] / temp
+			if !seen_any || z > max_z {
+				max_z = z
+				seen_any = true
+			}
 		}
-	}
-	mut k := 0
-	mut max_z := 0.0
-	for i := 0; i < logits.len; i++ {
-		if has_mask && !allowed[i] {
-			continue
+		mut sum_p := 0.0
+		for i := 0; i < logits.len; i++ {
+			if has_mask && !allowed[i] {
+				continue
+			}
+			z := logits[i] / temp
+			sum_p += math.exp(z - max_z)
 		}
-		z := logits[i] / s.cfg.temperature
-		if k == 0 || z > max_z {
-			max_z = z
+		if sum_p <= 0.0 || !math.is_finite(sum_p) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite softmax sum')
 		}
-		idxs[k] = i
-		probs[k] = z
-		k++
-	}
-	mut sum_p := 0.0
-	for i := 0; i < allowed_count; i++ {
-		p := math.exp(probs[i] - max_z)
-		probs[i] = p
-		sum_p += p
-	}
-	if sum_p <= 0.0 || !math.is_finite(sum_p) {
-		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite softmax sum')
-	}
-	for i := 0; i < allowed_count; i++ {
-		probs[i] /= sum_p
-	}
-	sort_candidates_desc(mut idxs, mut probs)
-	mut keep := allowed_count
-	if s.cfg.strategy in [.temperature_top_k, .temperature_top_k_top_p] && s.cfg.top_k < keep {
-		keep = s.cfg.top_k
+		mut heap_len := 0
+		for i := 0; i < logits.len; i++ {
+			if has_mask && !allowed[i] {
+				continue
+			}
+			z := logits[i] / temp
+			if heap_len == top_k {
+				root_z := unsafe { sc.buf_zs[0] }
+				if math.is_finite(root_z) {
+					abs_rz := math.abs(root_z)
+					margin := if abs_rz > 1.0 { abs_rz * 1e-12 } else { 1e-12 }
+					if z < root_z - margin {
+						continue
+					}
+				}
+			}
+			p := math.exp(z - max_z) / sum_p
+			if heap_len < top_k {
+				unsafe {
+					sc.buf_idxs[heap_len] = i
+					sc.buf_probs[heap_len] = p
+					sc.buf_zs[heap_len] = z
+				}
+				sc.heap_sift_up(heap_len)
+				heap_len++
+			} else if candidate_is_worse(unsafe { sc.buf_probs[0] }, unsafe { sc.buf_idxs[0] },
+				p, i) {
+				unsafe {
+					sc.buf_idxs[0] = i
+					sc.buf_probs[0] = p
+					sc.buf_zs[0] = z
+				}
+				sc.heap_sift_down(0, top_k)
+			}
+		}
+		// Extract min-heap (worst at root) into exact (prob desc, id asc) order in-place.
+		for end := heap_len - 1; end > 0; end-- {
+			unsafe {
+				ti := sc.buf_idxs[0]
+				tp := sc.buf_probs[0]
+				tz := sc.buf_zs[0]
+				sc.buf_idxs[0] = sc.buf_idxs[end]
+				sc.buf_probs[0] = sc.buf_probs[end]
+				sc.buf_zs[0] = sc.buf_zs[end]
+				sc.buf_idxs[end] = ti
+				sc.buf_probs[end] = tp
+				sc.buf_zs[end] = tz
+			}
+			sc.heap_sift_down(0, end)
+		}
+		keep = heap_len
+	} else {
+		sc.ensure_merge(allowed_count)!
+		mut k := 0
+		mut max_z := 0.0
+		for i := 0; i < logits.len; i++ {
+			if has_mask && !allowed[i] {
+				continue
+			}
+			z := logits[i] / temp
+			if k == 0 || z > max_z {
+				max_z = z
+			}
+			unsafe {
+				sc.buf_idxs[k] = i
+				sc.buf_probs[k] = z
+			}
+			k++
+		}
+		mut sum_p := 0.0
+		for i := 0; i < allowed_count; i++ {
+			p := math.exp(unsafe { sc.buf_probs[i] } - max_z)
+			unsafe {
+				sc.buf_probs[i] = p
+			}
+			sum_p += p
+		}
+		if sum_p <= 0.0 || !math.is_finite(sum_p) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite softmax sum')
+		}
+		for i := 0; i < allowed_count; i++ {
+			unsafe {
+				sc.buf_probs[i] /= sum_p
+			}
+		}
+		sc.sort_candidates_desc(allowed_count)
+		keep = allowed_count
+		if s.cfg.strategy in [.temperature_top_k, .temperature_top_k_top_p] && s.cfg.top_k < keep {
+			keep = s.cfg.top_k
+		}
 	}
 	if s.cfg.strategy in [.temperature_top_p, .temperature_top_k_top_p] {
 		mut cum := 0.0
 		mut nucleus_keep := keep
 		for i := 0; i < keep; i++ {
-			cum += probs[i]
+			cum += unsafe { sc.buf_probs[i] }
 			if cum >= s.cfg.top_p {
 				nucleus_keep = i + 1
 				break
@@ -274,7 +676,7 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 	}
 	mut kept_sum := 0.0
 	for i := 0; i < keep; i++ {
-		kept_sum += probs[i]
+		kept_sum += unsafe { sc.buf_probs[i] }
 	}
 	u := s.rng.next_f64_unit() or {
 		errors.destroy_error(err)
@@ -284,13 +686,13 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 	mut cdf := 0.0
 	mut chosen := keep - 1
 	for i := 0; i < keep; i++ {
-		cdf += probs[i]
+		cdf += unsafe { sc.buf_probs[i] }
 		if target < cdf {
 			chosen = i
 			break
 		}
 	}
-	return tokenizer.TokenId(idxs[chosen])
+	return tokenizer.TokenId(unsafe { sc.buf_idxs[chosen] })
 }
 
 fn logit_table_next_logits_fn(self voidptr, ctx &bctx.Context, step u32, history []tokenizer.TokenId, mut dst []f64) !int {
@@ -337,6 +739,14 @@ fn (mut s TokenStream) append_emitted_bytes(src []u8, n int) {
 	}
 	for i := 0; i < n; i++ {
 		s.emitted_text << src[i]
+	}
+}
+
+fn (mut s TokenStream) release_last_lease() {
+	if s.held_leases.len > 0 {
+		last := s.held_leases.len - 1
+		s.held_leases[last].release()
+		s.held_leases.trim(last)
 	}
 }
 
@@ -417,9 +827,19 @@ fn (mut s TokenStream) next_impl(ctx &bctx.Context, allowed []bool, has_mask boo
 		return errors.new_literal(err_provider_failed, .invalid_input, 'token generator returned unexpected logit count')
 	}
 	tok_id := if has_mask {
-		s.sampler.sample_with_mask(s.logits_buf, allowed)!
+		s.sampler.sample_with_mask(s.logits_buf, allowed) or {
+			s.release_last_lease()
+			s.reason = .provider_error
+			s.finished = true
+			return err
+		}
 	} else {
-		s.sampler.sample_next(s.logits_buf)!
+		s.sampler.sample_next(s.logits_buf) or {
+			s.release_last_lease()
+			s.reason = .provider_error
+			s.finished = true
+			return err
+		}
 	}
 	if s.opts.has_eos_token && tok_id == s.opts.eos_token_id {
 		s.reason = .eos_token
@@ -539,6 +959,20 @@ pub fn (s &Sampler) is_valid() bool {
 	return s.initialized
 }
 
+// clone returns an independent Sampler copy with the same config and PRNG state
+// and its own lazily allocated scratch storage (or an uninitialized Sampler if !s.initialized).
+pub fn (s Sampler) clone() Sampler {
+	if !s.initialized {
+		return Sampler{}
+	}
+	return Sampler{
+		initialized:    true
+		cfg:            s.cfg
+		rng:            s.rng
+		scratch_handle: 0
+	}
+}
+
 // sample_next selects a TokenId from finite logits according to SamplerConfig.
 pub fn (mut s Sampler) sample_next(logits []f64) !tokenizer.TokenId {
 	return s.sample_impl(logits, []bool{}, false)
@@ -549,9 +983,18 @@ pub fn (mut s Sampler) sample_with_mask(logits []f64, allowed []bool) !tokenizer
 	return s.sample_impl(logits, allowed, true)
 }
 
-// destroy resets Sampler state idempotently under -gc none.
+// destroy releases Sampler scratch buffers and resets state idempotently under -gc none.
 pub fn (mut s Sampler) destroy() {
+	if !s.initialized {
+		return
+	}
 	s.initialized = false
+	if s.scratch_handle != 0 {
+		mut sc := unsafe { &SamplerScratch(voidptr(s.scratch_handle)) }
+		sc.free_buffers()
+		unsafe { C.free(voidptr(s.scratch_handle)) }
+		s.scratch_handle = 0
+	}
 	s = Sampler{}
 }
 
