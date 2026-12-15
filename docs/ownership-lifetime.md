@@ -20,12 +20,17 @@ leaks** across all unit tests, law tests, external probes, and examples.
   calling `registry.destroy()` invalidates any borrowed views obtained from the
   registry. `ModelRef` returned by value from `admit` / `find` owns cloned
   strings and must be destroyed if owned (or `destroy()` is idempotent).
-- **`ai.tokenizer`:** `Tokenizer` owns its vocabulary tables; `OffsetMap` and
-  `StreamDecoder` own their internal buffers and must be destroyed by the
-  caller.
+- **`ai.tokenizer`:** `Tokenizer` owns its vocabulary tables and compact radix trie (`trie_nodes`, `trie_edges`); `OffsetMap` and `StreamDecoder` own their internal buffers and must be destroyed by the caller.
 - **`ai.inference`:** `TensorInput` borrows a `tensor.TensorView[f64]`. The
   caller must keep the backing `tensor.Tensor[f64]` alive for the duration of
-  `session.run(...)`. `TensorOutput` owns its output `tensor.Tensor[f64]`.
+  `session.run*`. `TensorOutput` owns its output `tensor.Tensor[f64]` and, when
+  created via `run_owned` or `run_timed`, its single-owner `base.resources.Lease`
+  (released idempotently in `TensorOutput.destroy()`).
+- **`ai.generate`:** `Sampler` owns lazily allocated C-backed scratch buffers
+  for top-k min-heap and hybrid merge sort, freed idempotently in
+  `Sampler.destroy()` (and by `TokenStream.destroy()`). Because this scratch
+  storage is outside the GC heap, `Sampler.destroy()` is required under both
+  default GC and `-gc none`; use `Sampler.clone()` for independent copies.
 - **`ai.kvcache`:** `CacheLease` is a generational single-release handle
   identifying `(cache_id, slot_handle, tenant_id)`. Releasing a lease through
   `kv.release(mut lease)` unpins its blocks and invalidates the handle; double

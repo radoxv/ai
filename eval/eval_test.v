@@ -981,3 +981,356 @@ fn test_linear_indexing_large_batch_dedup_and_leakage() ! {
 		errors.destroy_error(err)
 	}
 }
+
+// Independent full O(m*n) untrimmed Wagner-Fischer matrix oracle (no prefix/suffix trimming,
+// no axis swapping) using the identical (cost, del, ins, sub) total order.
+fn oracle_wf_full_matrix(ref_toks []string, hyp_toks []string) EditCounts {
+	m := ref_toks.len
+	n := hyp_toks.len
+	cols := n + 1
+	mut dp := []DpCell{len: (m + 1) * cols, cap: (m + 1) * cols}
+	unsafe { dp.flags.set(.noslices) }
+	defer {
+		unsafe { dp.free() }
+	}
+	for i := 0; i <= m; i++ {
+		dp[i * cols] = DpCell{
+			cost: i
+			del:  i
+		}
+	}
+	for j := 0; j <= n; j++ {
+		dp[j] = DpCell{
+			cost: j
+			ins:  j
+		}
+	}
+	for i := 1; i <= m; i++ {
+		for j := 1; j <= n; j++ {
+			d := dp[(i - 1) * cols + (j - 1)]
+			diag_c := if ref_toks[i - 1] == hyp_toks[j - 1] {
+				d
+			} else {
+				DpCell{
+					cost: d.cost + 1
+					sub:  d.sub + 1
+					del:  d.del
+					ins:  d.ins
+				}
+			}
+			u := dp[(i - 1) * cols + j]
+			del_c := DpCell{
+				cost: u.cost + 1
+				sub:  u.sub
+				del:  u.del + 1
+				ins:  u.ins
+			}
+			l := dp[i * cols + (j - 1)]
+			ins_c := DpCell{
+				cost: l.cost + 1
+				sub:  l.sub
+				del:  l.del
+				ins:  l.ins + 1
+			}
+			dp[i * cols + j] = best_of_three(diag_c, del_c, ins_c)
+		}
+	}
+	fin := dp[m * cols + n]
+	return EditCounts{
+		substitutions: fin.sub
+		deletions:     fin.del
+		insertions:    fin.ins
+		edits:         fin.cost
+		ref_len:       m
+		hyp_len:       n
+	}
+}
+
+fn test_ad29_wer_cer_wagner_fischer_oracle_empty_ref_graphemes_and_corpus() ! {
+	// 1. Fail-closed zero configs.
+	if _ := (WerConfig{}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (CerConfig{}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 2. Randomized differential oracle vs untrimmed O(mn) Wagner-Fischer matrix covering
+	//    m > n, m < n, m == n, common prefixes/suffixes, transpositions, and repeated symbols.
+	alphabet := ['a', 'b', 'c', 'd']
+	defer {
+		unsafe { (&array(&alphabet)).free() }
+	}
+	mut rng := u64(0x9e3779b97f4a7c15)
+	for trial := 0; trial < 200; trial++ {
+		rng = rng * u64(6364136223846793005) + u64(1442695040888963407)
+		m := int((rng >> 33) % u64(14))
+		rng = rng * u64(6364136223846793005) + u64(1442695040888963407)
+		n := int((rng >> 33) % u64(14))
+		mut r_toks := []string{len: m, cap: m}
+		defer {
+			unsafe { (&array(&r_toks)).free() }
+		}
+		mut h_toks := []string{len: n, cap: n}
+		defer {
+			unsafe { (&array(&h_toks)).free() }
+		}
+		for i := 0; i < m; i++ {
+			rng = rng * u64(6364136223846793005) + u64(1442695040888963407)
+			r_toks[i] = alphabet[int((rng >> 40) % u64(4))]
+		}
+		for j := 0; j < n; j++ {
+			rng = rng * u64(6364136223846793005) + u64(1442695040888963407)
+			h_toks[j] = alphabet[int((rng >> 40) % u64(4))]
+		}
+		got := sequence_edit_counts(r_toks, h_toks, 64)!
+		exp := oracle_wf_full_matrix(r_toks, h_toks)
+		assert got == exp
+		assert got.edits == got.substitutions + got.deletions + got.insertions
+		assert got.ref_len - got.deletions + got.insertions == got.hyp_len
+	}
+
+	// Explicit transposition tie-break & asymmetric direction (ref->hyp: deletion vs insertion).
+	ab_ref := ['a', 'b']
+	ba_hyp := ['b', 'a']
+	defer {
+		unsafe {
+			(&array(&ab_ref)).free()
+			(&array(&ba_hyp)).free()
+		}
+	}
+	ab_got := sequence_edit_counts(ab_ref, ba_hyp, 16)!
+	assert ab_got == oracle_wf_full_matrix(ab_ref, ba_hyp)
+	assert ab_got.edits == 2 && ab_got.substitutions == 2 && ab_got.deletions == 0
+		&& ab_got.insertions == 0
+
+	short_ref := ['x']
+	long_hyp := ['x', 'y', 'z']
+	defer {
+		unsafe {
+			(&array(&short_ref)).free()
+			(&array(&long_hyp)).free()
+		}
+	}
+	ins_got := sequence_edit_counts(short_ref, long_hyp, 16)!
+	assert ins_got.insertions == 2 && ins_got.deletions == 0 && ins_got.edits == 2
+	del_got := sequence_edit_counts(long_hyp, short_ref, 16)!
+	assert del_got.deletions == 2 && del_got.insertions == 0 && del_got.edits == 2
+
+	// 3. Empty reference policies (strictly finite, never +Inf or NaN).
+	wer_reject := WerConfig{
+		norm_mode:        .none
+		word_split:       .ascii_whitespace
+		unicode_profile:  .u16_0
+		empty_ref_policy: .reject
+		max_input_bytes:  4096
+		max_tokens:       256
+	}
+	if _ := compute_wer('', '', wer_reject) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	wer_z_rej := WerConfig{
+		...wer_reject
+		empty_ref_policy: .zero_if_both_empty_else_reject
+	}
+	r_both_empty := compute_wer('   ', '\t\n', wer_z_rej)!
+	assert r_both_empty.rate == 0.0 && !r_both_empty.empty_ref_mismatch
+	if _ := compute_wer('', 'spurious', wer_z_rej) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	wer_z_one := WerConfig{
+		...wer_reject
+		empty_ref_policy: .zero_if_both_empty_else_one
+	}
+	r_empty_mis := compute_wer('', 'two words', wer_z_one)!
+	assert math.is_finite(r_empty_mis.rate) && r_empty_mis.rate == 1.0
+	assert r_empty_mis.empty_ref_mismatch
+	assert r_empty_mis.counts.insertions == 2 && r_empty_mis.counts.ref_len == 0
+
+	// 4. Normalization (NFD -> ASCII lower -> NFC canonical equivalence) & Unicode whitespace splitting.
+	wer_nfc := WerConfig{
+		norm_mode:        .nfc_ascii_lower
+		word_split:       .unicode_whitespace
+		unicode_profile:  .u18_0
+		empty_ref_policy: .zero_if_both_empty_else_one
+		max_input_bytes:  4096
+		max_tokens:       256
+	}
+	// 'CAFE\u0301' (decomposed uppercase), 'CAF\u00c9' (precomposed uppercase) and 'caf\u00e9'
+	// must all normalize identically, and U+212A (KELVIN SIGN) must match 'k' and 'K'.
+	res_nfc := compute_wer('CAFE\u0301\u00a0World', 'caf\u00e9 world', wer_nfc)!
+	assert res_nfc.rate == 0.0 && res_nfc.counts.edits == 0 && res_nfc.counts.ref_len == 2
+	res_precomp := compute_wer('CAF\u00c9\u00a0\u212a', 'caf\u00e9 k', wer_nfc)!
+	assert res_precomp.rate == 0.0 && res_precomp.counts.edits == 0 && res_precomp.counts.ref_len == 2
+	// Huge max_input_bytes (near max_int) must never wrap the NFC expansion limit.
+	huge_nfc_cfg := WerConfig{
+		...wer_nfc
+		max_input_bytes: max_int
+	}
+	res_huge := compute_wer('CAFE\u0301', 'caf\u00e9', huge_nfc_cfg)!
+	assert res_huge.rate == 0.0 && res_huge.counts.edits == 0
+
+	// 5. CER: UAX #29 extended grapheme clusters vs codepoints (ZWJ emoji + combining mark).
+	cer_graph := CerConfig{
+		norm_mode:        .none
+		char_unit:        .graphemes
+		unicode_profile:  .u16_0
+		empty_ref_policy: .zero_if_both_empty_else_one
+		max_input_bytes:  4096
+		max_units:        512
+	}
+	cer_cp := CerConfig{
+		...cer_graph
+		char_unit: .codepoints
+	}
+	// Family emoji '👨‍👩‍👧‍👦' is 1 grapheme cluster (7 codepoints); replacing it with '😀' is 1 sub in graphemes.
+	fam_g := compute_cer('👨‍👩‍👧‍👦!', '😀!', cer_graph)!
+	assert fam_g.counts.ref_len == 2 && fam_g.counts.hyp_len == 2 && fam_g.counts.substitutions == 1
+	assert math.abs(fam_g.rate - 0.5) < 1e-12
+	fam_c := compute_cer('👨‍👩‍👧‍👦!', '😀!', cer_cp)!
+	assert fam_c.counts.ref_len == 8 && fam_c.counts.hyp_len == 2 && fam_c.counts.edits == 7
+	// Combining mark 'e\u0301' is 1 grapheme cluster under u18_0 as well.
+	cer_u18 := CerConfig{
+		...cer_graph
+		unicode_profile: .u18_0
+	}
+	comb_g := compute_cer('e\u0301a', 'e\u0301b', cer_u18)!
+	assert comb_g.counts.ref_len == 2 && comb_g.counts.substitutions == 1 && comb_g.rate == 0.5
+
+	// 6. Corpus micro-averaging: total_edits / total_ref_units != macro average!
+	//    Pair 1: ref len 1, 1 edit (sentence WER = 1.0)
+	//    Pair 2: ref len 9, 0 edits (sentence WER = 0.0)
+	//    Macro average would be 0.5, micro-averaged corpus WER is 1 / 10 = 0.1!
+	refs := ['one', 'a b c d e f g h i']
+	hyps := ['two', 'a b c d e f g h i']
+	defer {
+		unsafe {
+			(&array(&refs)).free()
+			(&array(&hyps)).free()
+		}
+	}
+	corp := compute_corpus_wer(refs, hyps, wer_z_one)!
+	assert corp.pair_count == 2
+	assert corp.total_edits == u64(1) && corp.total_ref_units == u64(10)
+	assert math.abs(corp.rate - 0.1) < 1e-12
+
+	// Corpus CER with empty-ref utterance in corpus + non-empty utterance: micro-avg uses total_ref_units.
+	crefs := ['', 'abcd']
+	chyps := ['xy', 'abcd']
+	defer {
+		unsafe {
+			(&array(&crefs)).free()
+			(&array(&chyps)).free()
+		}
+	}
+	ccorp := compute_corpus_cer(crefs, chyps, cer_graph)!
+	assert ccorp.total_edits == u64(2) && ccorp.insertions == u64(2)
+		&& ccorp.total_ref_units == u64(4)
+	assert !ccorp.empty_ref_mismatch && math.abs(ccorp.rate - 0.5) < 1e-12
+
+	// CorpusErrorRate accumulator: invalid/impossible/overflowing counts rejected atomically,
+	// EmptyRefPolicy.unset fails closed even on non-empty corpora, and destroy() is idempotent.
+	mut acc := new_corpus_error_rate()
+	assert acc.is_valid()
+	if _ := acc.add_counts(EditCounts{
+		substitutions: 1
+		edits:         2
+		ref_len:       1
+		hyp_len:       1
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	// Mathematically impossible substitutions > ref_len - deletions must be rejected.
+	if _ := acc.add_counts(EditCounts{
+		substitutions: 2
+		deletions:     0
+		insertions:    0
+		edits:         2
+		ref_len:       1
+		hyp_len:       1
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	// Overflow-wrap attempt with max_int must fail closed without mutating accumulator.
+	if _ := acc.add_counts(EditCounts{
+		substitutions: max_int
+		deletions:     max_int
+		insertions:    2
+		edits:         0
+		ref_len:       max_int
+		hyp_len:       2
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert acc.pair_count() == 0
+	// EmptyRefPolicy.unset must fail closed even when total_ref_units > 0.
+	acc.add_counts(EditCounts{
+		substitutions: 1
+		edits:         1
+		ref_len:       4
+		hyp_len:       4
+	})!
+	if _ := acc.rate(.unset) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := acc.result(.unset) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	acc.destroy()
+	acc.destroy()
+	assert !acc.is_valid()
+
+	// Invalid UTF-8 & max_input_bytes / max_tokens limits fail closed cleanly under LSan.
+	bad_utf8_raw := [u8(0xff), 0xfe]
+	defer {
+		unsafe { bad_utf8_raw.free() }
+	}
+	bad_utf8 := bad_utf8_raw.bytestr()
+	defer {
+		unsafe { bad_utf8.free() }
+	}
+	if _ := compute_wer(bad_utf8, 'ok', wer_z_one) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	small_cfg := WerConfig{
+		...wer_z_one
+		max_tokens: 2
+	}
+	if _ := compute_wer('one two three', 'one', small_cfg) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert MetricKind.wer != MetricKind.cer
+}

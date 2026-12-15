@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "ai-inference"
-intent = "Verify ai.inference: fail-closed InferenceOptions, policy/digest verification on session creation, zero-copy TensorInput binding, deterministic LinearModelProvider execution, NaN/shape/budget rejection, and closed-session fail-closed behavior."
+intent = "Verify ai.inference: fail-closed InferenceOptions, policy/digest verification, zero-copy TensorInput binding, single-owner output budget Lease lifetime, zero-clone strided finiteness checks, clamped timed execution, dtype/precision negotiation, and closed-session fail-closed behavior."
 
 [use]
 profile = "ai-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["inference/inference.v"]
+code = ["inference/*.v"]
 
 [cases.zero-options-fail-closed]
 at = ["unit"]
@@ -79,6 +79,52 @@ when.operation = "inf_closed"
 then.ok = false
 then.error_code = "150703"
 then.category = "closed"
+
+[cases.run-owned-holds-single-owner-lease-until-destroy]
+at = ["unit"]
+writes = []
+when.operation = "inf_run_owned_lease"
+then.ok = true
+then.error_code = ""
+then.int_output = 8192
+then.int_secondary = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.strided-3d-nan-rejected-without-clone]
+at = ["unit"]
+writes = []
+when.operation = "inf_strided_3d_nan"
+then.ok = false
+then.error_code = "150707"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.timed-run-enforces-clamped-deadline-preserving-dst]
+at = ["unit"]
+writes = []
+when.operation = "inf_timed_clamped_deadline"
+then.ok = false
+then.error_code = "150712"
+then.category = "timeout"
+then.bool_output = true
+
+[cases.precision-and-dtype-mismatch-rejected-before-compute]
+at = ["unit"]
+writes = []
+when.operation = "inf_dtype_precision_mismatch"
+then.ok = false
+then.error_code = "150706"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.timeout-ms-overflow-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "inf_timeout_overflow"
+then.ok = false
+then.error_code = "150701"
+then.category = "invalid_input"
 
 [approval]
 behavior_ref = "dr2b:41713c723a62"

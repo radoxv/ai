@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "ai-eval"
-intent = "Verify ai.eval: fail-closed dataset/policy validation, train-vs-eval split leakage rejection, independent oracle scoring with Wilson CI and secret-redacted traces, RiskweirPolicyMeta bounds, and pure-V plumbline/riskweir neutral JSONL export."
+intent = "Verify ai.eval: fail-closed dataset/policy validation, train-vs-eval split leakage rejection, independent oracle scoring with Wilson CI and secret-redacted traces, WER/CER sequence metrics with finite empty-ref policies and corpus micro-averaging, RiskweirPolicyMeta bounds, and pure-V plumbline/riskweir neutral JSONL export."
 
 [use]
 profile = "ai-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["eval/eval.v"]
+code = ["eval/*.v"]
 
 [cases.zero-regression-policy-fails-closed]
 at = ["unit"]
@@ -102,6 +102,44 @@ when.operation = "eval_riskweir_export_short_dst"
 then.ok = false
 then.error_code = "151009"
 then.category = "invalid_input"
+then.bool_output = true
+
+[cases.zero-wer-config-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "eval_wer_zero_config"
+then.ok = false
+then.error_code = "151001"
+then.category = "invalid_input"
+
+[cases.empty-ref-policy-returns-finite-rate-or-rejects]
+at = ["unit"]
+writes = []
+when.operation = "eval_wer_empty_ref"
+then.ok = true
+then.error_code = ""
+then.int_output = 1000
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.cer-grapheme-mode-treats-zwj-emoji-and-combining-as-single-units]
+at = ["unit"]
+writes = []
+when.operation = "eval_cer_grapheme_emoji"
+then.ok = true
+then.error_code = ""
+then.int_output = 500
+then.int_secondary = 2
+then.bool_output = true
+
+[cases.corpus-wer-micro-averages-total-edits-over-total-ref-units]
+at = ["unit"]
+writes = []
+when.operation = "eval_wer_corpus_micro"
+then.ok = true
+then.error_code = ""
+then.int_output = 100
+then.int_secondary = 10
 then.bool_output = true
 
 [approval]

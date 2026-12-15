@@ -99,6 +99,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'math',
         'memory',
         'tensor',
+        'time',
     },
     'ai.generate': {
         'ai',
@@ -132,6 +133,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'base.errors',
         'base.resources',
         'codec.json',
+        'codec.text',
         'inspect',
         'kernels',
         'kernels.stats',

@@ -49,6 +49,8 @@ pub enum MetricKind {
 	recall_at_k
 	latency_ms
 	token_cost
+	wer
+	cer
 }
 
 // JudgeKind discloses whether evaluation uses a deterministic oracle or a biased model judge.

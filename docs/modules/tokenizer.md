@@ -22,7 +22,8 @@ detokenization.
 
 ## Invariants & Ownership
 
-- Special token IDs and texts are verified collision-free against each other and the base vocabulary at construction time.
+- Special token IDs and texts are verified collision-free against each other and the base vocabulary at construction time using expected-O(1) hash-table validation (non-adversarial vocabularies; vocabulary cardinality capped at `2^28`).
+- `encode` / `encode_with_offsets` perform longest-match tokenization via a compact BFS-contiguous path-compressed flat radix trie owned by `Tokenizer` and freed idempotently in `destroy()`.
 - Input text is validated as well-formed UTF-8 via `codec.text.view` and bounded by `max_input_bytes` / `max_output_tokens`.
 - `OffsetMap` records explicit `OffsetUnit` (`.bytes` or `.codepoints`); never mixes units.
 - `StreamDecoder` buffers incomplete multi-byte UTF-8 sequences across token chunks and emits complete valid UTF-8; trailing truncated UTF-8 fails closed on `finalize()`.

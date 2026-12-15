@@ -204,9 +204,9 @@ colliding with the repository `tools/` directory.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (22 contracts / 158
-cases, all owner-approved; any new contract changes stay in draft until sealed
-with `drift approve`).
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (22 contracts / 167
+cases; any new or revised contracts stay in draft until sealed with
+`drift approve`).
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate
