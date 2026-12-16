@@ -5,6 +5,44 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- **`ai.kvcache` (opt-in block-level radix prefix KV-cache):**
+  - Add `kvcache/radix.v` implementing `RadixPrefixCache`, `RadixPrefixScope`,
+    `RadixPrefixCacheConfig`, `RadixPrefixMatch`, `RadixLease`,
+    `RadixPrefixCacheStats`, and `KvBlockSpec.equals` for contiguous
+    multi-block token prefix indexing over a flat token pool and open-addressed
+    edge hash table with backward-shift deletion and exact token-by-token
+    verification (zero hash-only false hits).
+  - Enforce strict multi-tenant namespace and eviction isolation: a tenant can
+    never hit or evict another tenant's prefix blocks, and domain isolation
+    covers `(tenant_id, model_digest, tokenizer_digest, quantization,
+    block_spec)`.
+  - Enforce explicit two-phase `acquire` / `publish` lifecycle (excluding
+    unpublished and incomplete trailing blocks `< block_tokens` from prefix
+    reuse), prefix pin monotonicity (`parent.pin_count >= child.pin_count`),
+    deterministic per-tenant indexed min-heap `.lru` / `.fifo` leaf eviction,
+    atomic fail-closed preflight across all rejection paths, monotonic `u64`
+    lease identity on single-release `RadixLease` handles with idempotent
+    `RadixLease.destroy()`, per-cache keyed hashing, and idempotent
+    `RadixPrefixCache.destroy()` with zero ASan/LSan/UBSan leaks under `-gc none`.
+- **`ai.generate` (adaptive introselect + prefix introsort top-k fast path):**
+  - Add an adaptive third internal stochastic top-k path in `Sampler`
+    (`512 <= top_k < allowed_count`) using Hoare median-of-3 introselect and
+    in-place prefix introsort (with worst-case heapsort fallback) over `O(V)`
+    primary scratch buffers only (half the scratch footprint of full merge sort,
+    trading `O(k)` min-heap scratch for `O(V)` primary buffers once
+    `top_k >= 512`), while retaining the `O(k)` min-heap for `top_k < 512` and
+    bottom-up hybrid merge sort for full-vocabulary sorting, preserving 100%
+    bit-exact normalized probability ordering, tie-breaking, and PRNG cadence.
+  - Reject both positive and negative scaled-logit overflows (`!math.is_finite(logit / temperature)`)
+    fail-closed with `err_nan_or_inf` across all stochastic sampling paths
+    without advancing PRNG state.
+- **Contracts & documentation:**
+  - Expand `ai-kvcache` DRIFT contract (`kvcache/kvcache.v`, `kvcache/radix.v`,
+    6 new cases; 173 cases total across 22 contracts) with bound `-gc none`
+    bridge tests.
+
 ## 0.2.0
 
 - **`ai.inference` (single-owner output lease & zero-clone finite scan):**

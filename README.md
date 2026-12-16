@@ -149,7 +149,7 @@ colliding with the repository `tools/` directory.
 | [AI](docs/modules/ai.md) | `import ai` | Shared taint/provenance lattice, SHA-256 digests, token-usage accounting |
 | [Models](docs/modules/models.md) | `import ai.models` | Local model registry with SHA-256, license, quantization, and tokenizer checks |
 | [Tokenizer](docs/modules/tokenizer.md) | `import ai.tokenizer` | Collision-free special tokens, byte/codepoint offsets, streaming UTF-8 `StreamDecoder` |
-| [KVCache](docs/modules/kvcache.md) | `import ai.kvcache` | Tenant- and digest-isolated paged KV cache with generational `CacheLease` |
+| [KVCache](docs/modules/kvcache.md) | `import ai.kvcache` | Tenant- and digest-isolated paged KV cache & opt-in `RadixPrefixCache` |
 | [Inference](docs/modules/inference.md) | `import ai.inference` | Tensor-in/tensor-out sessions behind `InferenceProviderRef` + reference provider |
 | [Generate](docs/modules/generate.md) | `import ai.generate` | Pull-based `TokenStream`, backpressure, cancellation, sampling, `StopReason` |
 | [Structured](docs/modules/structured.md) | `import ai.structured` | Bounded grammar compiler over `codec.schema.Schema` separating syntax from semantics |
@@ -204,7 +204,7 @@ colliding with the repository `tools/` directory.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (22 contracts / 167
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (22 contracts / 173
 cases; any new or revised contracts stay in draft until sealed with
 `drift approve`).
 

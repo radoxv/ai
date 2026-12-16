@@ -183,6 +183,8 @@ fn bytes_contains_str(hay []u8, needle string) bool {
 }
 
 const merge_insertion_cutoff = 20
+const introselect_insertion_cutoff = 32
+const topk_introselect_min_k = 512
 
 @[inline]
 fn candidate_is_worse(p_a f64, id_a int, p_b f64, id_b int) bool {
@@ -192,6 +194,21 @@ fn candidate_is_worse(p_a f64, id_a int, p_b f64, id_b int) bool {
 @[inline]
 fn candidate_is_better_or_eq(p_a f64, id_a int, p_b f64, id_b int) bool {
 	return p_a > p_b || (p_a == p_b && id_a <= id_b)
+}
+
+@[inline]
+fn candidate_is_better(p_a f64, id_a int, p_b f64, id_b int) bool {
+	return p_a > p_b || (p_a == p_b && id_a < id_b)
+}
+
+fn floor_log2(n int) int {
+	mut l := 0
+	mut v := n
+	for v > 1 {
+		v >>= 1
+		l++
+	}
+	return l
 }
 
 fn c_calloc_checked(count int, elem_size int) !voidptr {
@@ -500,6 +517,191 @@ fn (mut sc SamplerScratch) sort_candidates_desc(n int) {
 	}
 }
 
+@[inline]
+fn (mut sc SamplerScratch) swap_primary(a int, b int) {
+	unsafe {
+		ti := sc.buf_idxs[a]
+		tp := sc.buf_probs[a]
+		sc.buf_idxs[a] = sc.buf_idxs[b]
+		sc.buf_probs[a] = sc.buf_probs[b]
+		sc.buf_idxs[b] = ti
+		sc.buf_probs[b] = tp
+	}
+}
+
+fn (mut sc SamplerScratch) heap_sift_down_range(base int, start int, size int) {
+	mut cur := start
+	for {
+		left := cur * 2 + 1
+		if left >= size {
+			break
+		}
+		mut worst := left
+		right := left + 1
+		unsafe {
+			if right < size
+				&& candidate_is_worse(sc.buf_probs[base + right], sc.buf_idxs[base + right], sc.buf_probs[base + left], sc.buf_idxs[base + left]) {
+				worst = right
+			}
+			if candidate_is_worse(sc.buf_probs[base + worst], sc.buf_idxs[base + worst],
+				sc.buf_probs[base + cur], sc.buf_idxs[base + cur]) {
+				sc.swap_primary(base + cur, base + worst)
+				cur = worst
+			} else {
+				break
+			}
+		}
+	}
+}
+
+fn (mut sc SamplerScratch) heapsort_range_desc(lo int, hi int) {
+	n := hi - lo
+	if n <= 1 {
+		return
+	}
+	for i := n / 2 - 1; i >= 0; i-- {
+		sc.heap_sift_down_range(lo, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		sc.swap_primary(lo, lo + end)
+		sc.heap_sift_down_range(lo, 0, end)
+	}
+}
+
+fn (mut sc SamplerScratch) median3_to_mid(lo int, mid int, hi_last int) {
+	unsafe {
+		if candidate_is_better(sc.buf_probs[mid], sc.buf_idxs[mid], sc.buf_probs[lo], sc.buf_idxs[lo]) {
+			sc.swap_primary(lo, mid)
+		}
+		if candidate_is_better(sc.buf_probs[hi_last], sc.buf_idxs[hi_last], sc.buf_probs[lo],
+			sc.buf_idxs[lo]) {
+			sc.swap_primary(lo, hi_last)
+		}
+		if candidate_is_better(sc.buf_probs[hi_last], sc.buf_idxs[hi_last], sc.buf_probs[mid],
+			sc.buf_idxs[mid]) {
+			sc.swap_primary(mid, hi_last)
+		}
+	}
+}
+
+// partition_hoare_desc partitions [lo..hi) (hi - lo >= 3) under strict total order
+// (prob desc, id asc) returning cut in [lo + 1, hi - 1] with [lo..cut) >= piv >= [cut..hi).
+fn (mut sc SamplerScratch) partition_hoare_desc(lo int, hi int) int {
+	mid := lo + (hi - lo) / 2
+	hi_last := hi - 1
+	sc.median3_to_mid(lo, mid, hi_last)
+	piv_p := unsafe { sc.buf_probs[mid] }
+	piv_id := unsafe { sc.buf_idxs[mid] }
+	mut i := lo
+	mut j := hi_last
+	unsafe {
+		for {
+			for {
+				i++
+				if !candidate_is_better(sc.buf_probs[i], sc.buf_idxs[i], piv_p, piv_id) {
+					break
+				}
+			}
+			for {
+				j--
+				if !candidate_is_worse(sc.buf_probs[j], sc.buf_idxs[j], piv_p, piv_id) {
+					break
+				}
+			}
+			if i >= j {
+				return i
+			}
+			sc.swap_primary(i, j)
+		}
+	}
+	return i
+}
+
+// introselect_topk_with_limit partitions [0..n) in-place so [0..k) holds the exact k
+// best elements under (prob desc, id asc), falling back to heapsort when depth hits 0.
+fn (mut sc SamplerScratch) introselect_topk_with_limit(n int, k int, depth_limit_in int) {
+	if k <= 0 || k >= n {
+		return
+	}
+	mut lo := 0
+	mut hi := n
+	mut depth_limit := depth_limit_in
+	for hi - lo > introselect_insertion_cutoff {
+		if depth_limit <= 0 {
+			sc.heapsort_range_desc(lo, hi)
+			return
+		}
+		depth_limit--
+		cut := sc.partition_hoare_desc(lo, hi)
+		if k <= cut {
+			hi = cut
+		} else {
+			lo = cut
+		}
+	}
+	sc.insertion_sort_range_desc(lo, hi)
+}
+
+// introselect_topk partitions [0..n) in-place so [0..k) holds the exact k best
+// elements under (prob desc, id asc), falling back to heapsort when depth hits 0.
+fn (mut sc SamplerScratch) introselect_topk(n int, k int) {
+	sc.introselect_topk_with_limit(n, k, 2 * floor_log2(n) + 2)
+}
+
+// introsort_range_desc_with_limit sorts [lo_in..hi_in) in-place in descending
+// (prob desc, id asc) order with O(log n) explicit stack and heapsort fallback.
+fn (mut sc SamplerScratch) introsort_range_desc_with_limit(lo_in int, hi_in int, depth_limit_in int) {
+	if hi_in - lo_in <= 1 {
+		return
+	}
+	mut stack_lo := [64]int{}
+	mut stack_hi := [64]int{}
+	mut stack_depth := [64]int{}
+	stack_lo[0] = lo_in
+	stack_hi[0] = hi_in
+	stack_depth[0] = depth_limit_in
+	mut sp := 1
+	for sp > 0 {
+		sp--
+		mut lo := stack_lo[sp]
+		mut hi := stack_hi[sp]
+		mut depth := stack_depth[sp]
+		for hi - lo > merge_insertion_cutoff {
+			if depth <= 0 || sp >= 63 {
+				sc.heapsort_range_desc(lo, hi)
+				lo = hi
+				break
+			}
+			depth--
+			cut := sc.partition_hoare_desc(lo, hi)
+			left_len := cut - lo
+			right_len := hi - cut
+			if left_len > right_len {
+				stack_lo[sp] = lo
+				stack_hi[sp] = cut
+				stack_depth[sp] = depth
+				sp++
+				lo = cut
+			} else {
+				stack_lo[sp] = cut
+				stack_hi[sp] = hi
+				stack_depth[sp] = depth
+				sp++
+				hi = cut
+			}
+		}
+		if hi - lo > 1 {
+			sc.insertion_sort_range_desc(lo, hi)
+		}
+	}
+}
+
+// introsort_range_desc sorts [lo_in..hi_in) in-place in descending (prob desc, id asc)
+// order with O(log n) explicit stack and worst-case heapsort fallback.
+fn (mut sc SamplerScratch) introsort_range_desc(lo_in int, hi_in int) {
+	sc.introsort_range_desc_with_limit(lo_in, hi_in, 2 * floor_log2(hi_in - lo_in) + 2)
+}
+
 fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tokenizer.TokenId {
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'sampler is not initialized')
@@ -542,8 +744,10 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 	}
 	mut sc := unsafe { &SamplerScratch(voidptr(s.scratch_handle)) }
 	temp := s.cfg.temperature
-	use_topk_heap := s.cfg.strategy in [.temperature_top_k, .temperature_top_k_top_p]
+	is_topk_mode := s.cfg.strategy in [.temperature_top_k, .temperature_top_k_top_p]
 		&& s.cfg.top_k < allowed_count
+	use_topk_heap := is_topk_mode && s.cfg.top_k < topk_introselect_min_k
+	use_topk_introselect := is_topk_mode && s.cfg.top_k >= topk_introselect_min_k
 	mut keep := 0
 	if use_topk_heap {
 		top_k := s.cfg.top_k
@@ -555,6 +759,9 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 				continue
 			}
 			z := logits[i] / temp
+			if !math.is_finite(z) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite scaled logit')
+			}
 			if !seen_any || z > max_z {
 				max_z = z
 				seen_any = true
@@ -622,6 +829,47 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 			sc.heap_sift_down(0, end)
 		}
 		keep = heap_len
+	} else if use_topk_introselect {
+		top_k := s.cfg.top_k
+		sc.ensure_primary(allowed_count)!
+		mut k := 0
+		mut max_z := 0.0
+		for i := 0; i < logits.len; i++ {
+			if has_mask && !allowed[i] {
+				continue
+			}
+			z := logits[i] / temp
+			if !math.is_finite(z) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite scaled logit')
+			}
+			if k == 0 || z > max_z {
+				max_z = z
+			}
+			unsafe {
+				sc.buf_idxs[k] = i
+				sc.buf_probs[k] = z
+			}
+			k++
+		}
+		mut sum_p := 0.0
+		for i := 0; i < allowed_count; i++ {
+			p := math.exp(unsafe { sc.buf_probs[i] } - max_z)
+			unsafe {
+				sc.buf_probs[i] = p
+			}
+			sum_p += p
+		}
+		if sum_p <= 0.0 || !math.is_finite(sum_p) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite softmax sum')
+		}
+		for i := 0; i < allowed_count; i++ {
+			unsafe {
+				sc.buf_probs[i] /= sum_p
+			}
+		}
+		sc.introselect_topk(allowed_count, top_k)
+		sc.introsort_range_desc(0, top_k)
+		keep = top_k
 	} else {
 		sc.ensure_merge(allowed_count)!
 		mut k := 0
@@ -631,6 +879,9 @@ fn (mut s Sampler) sample_impl(logits []f64, allowed []bool, has_mask bool) !tok
 				continue
 			}
 			z := logits[i] / temp
+			if !math.is_finite(z) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite scaled logit')
+			}
 			if k == 0 || z > max_z {
 				max_z = z
 			}
