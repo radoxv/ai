@@ -769,3 +769,396 @@ fn test_ad24_ad26_differential_oracle_parity_and_scratch_reuse() ! {
 		_ = s_reuse.sample_next(lv)!
 	}
 }
+
+// Musser's median-of-3 killer permutation (even length n) triggers O(n^2) quicksort
+// without introselect/introsort depth fallback.
+fn make_median3_killer_logits(n int) []f64 {
+	half := n / 2
+	mut out := []f64{len: n, cap: n}
+	for i := 0; i < half; i++ {
+		if i % 2 == 0 {
+			out[i] = f64(i + 1) * 0.01
+		} else {
+			out[i] = f64(half + i) * 0.01
+		}
+		out[half + i] = f64((i + 1) * 2) * 0.01
+	}
+	return out
+}
+
+fn oracle_topk_prefix(logits []f64, allowed []bool, has_mask bool, temp f64, k int) ([]int, []f64) {
+	mut allowed_count := 0
+	for i := 0; i < logits.len; i++ {
+		if !has_mask || allowed[i] {
+			allowed_count++
+		}
+	}
+	mut idxs := []int{len: allowed_count, cap: allowed_count}
+	mut probs := []f64{len: allowed_count, cap: allowed_count}
+	mut pos := 0
+	mut max_z := 0.0
+	for i := 0; i < logits.len; i++ {
+		if has_mask && !allowed[i] {
+			continue
+		}
+		z := logits[i] / temp
+		if pos == 0 || z > max_z {
+			max_z = z
+		}
+		idxs[pos] = i
+		probs[pos] = z
+		pos++
+	}
+	mut sum_p := 0.0
+	for i := 0; i < allowed_count; i++ {
+		p := math.exp(probs[i] - max_z)
+		probs[i] = p
+		sum_p += p
+	}
+	for i := 0; i < allowed_count; i++ {
+		probs[i] /= sum_p
+	}
+	// Reference insertion sort on (prob desc, id asc).
+	for i := 1; i < allowed_count; i++ {
+		kp := probs[i]
+		ki := idxs[i]
+		mut j := i - 1
+		for j >= 0 && (probs[j] < kp || (probs[j] == kp && idxs[j] > ki)) {
+			probs[j + 1] = probs[j]
+			idxs[j + 1] = idxs[j]
+			j--
+		}
+		probs[j + 1] = kp
+		idxs[j + 1] = ki
+	}
+	keep := if k < allowed_count { k } else { allowed_count }
+	mut out_i := []int{len: keep, cap: keep}
+	mut out_p := []f64{len: keep, cap: keep}
+	for i := 0; i < keep; i++ {
+		out_i[i] = idxs[i]
+		out_p[i] = probs[i]
+	}
+	unsafe {
+		idxs.free()
+		probs.free()
+	}
+	return out_i, out_p
+}
+
+fn test_ad27_introselect_differential_oracle_and_adversarial() ! {
+	// Exercise exact crossover boundaries: 511 (heap), 512 (introselect), 768, 1024 (merge when == V).
+	ks := [511, 512, 513, 768, 1024]
+	defer {
+		unsafe { ks.free() }
+	}
+	strategies := [
+		SamplingStrategy.temperature_top_k,
+		SamplingStrategy.temperature_top_k_top_p,
+	]
+	defer {
+		unsafe { strategies.free() }
+	}
+	sync_logits := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	defer {
+		unsafe { sync_logits.free() }
+	}
+
+	// Build 6 adversarial distributions at V = 1024.
+	v := 1024
+	mut dist_names := ['ties', 'all_equal', 'ascending', 'descending', 'underflow_ties',
+		'median3_killer']
+	defer {
+		unsafe { (&array(&dist_names)).free() }
+	}
+	mut mask := []bool{len: v, cap: v}
+	defer {
+		unsafe { mask.free() }
+	}
+	for i := 0; i < v; i++ {
+		// Leave ~700 allowed tokens so k = 512 < allowed_count triggers introselect even masked.
+		mask[i] = (i % 3) != 1
+	}
+
+	mut lcg := u64(0xdeadbeefcafebabe)
+	for dist in dist_names {
+		mut logits := if dist == 'median3_killer' {
+			make_median3_killer_logits(v)
+		} else {
+			[]f64{len: v, cap: v}
+		}
+		defer {
+			unsafe { logits.free() }
+		}
+		if dist != 'median3_killer' {
+			for i := 0; i < v; i++ {
+				lcg = lcg * u64(6364136223846793005) + u64(1442695040888963407)
+				match dist {
+					'ties' {
+						bucket := int((lcg >> 33) % u64(11))
+						logits[i] = f64(bucket - 5) * 0.5
+					}
+					'all_equal' {
+						logits[i] = 1.5
+					}
+					'ascending' {
+						logits[i] = f64(i) * 0.01 - 5.0
+					}
+					'descending' {
+						logits[i] = f64(v - i) * 0.01 - 5.0
+					}
+					'underflow_ties' {
+						logits[i] = if i % 256 == 3 {
+							0.0
+						} else {
+							-750.0 - f64(i % 100)
+						}
+					}
+					else {}
+				}
+			}
+		}
+
+		for strat in strategies {
+			for tk in ks {
+				cfg := SamplerConfig{
+					strategy:           strat
+					temperature:        0.8
+					top_k:              tk
+					top_p:              0.92
+					seed:               u64(tk * 31 + int(strat) * 7 + dist.len)
+					rng_algo:           .xoshiro256ss_v1
+					repetition_penalty: 1.0
+				}
+				mut s := new_sampler(cfg)!
+				defer {
+					s.destroy()
+					s.destroy()
+				}
+				mut orng := random.seeded(random.seed_from_u64(cfg.seed), cfg.rng_algo)!
+				for iter := 0; iter < 3; iter++ {
+					got := s.sample_next(logits)!
+					exp := oracle_sample_quadratic(logits, []bool{}, false, cfg, mut orng)!
+					assert got == exp
+					// Bit-exact verification of the full retained top-k prefix across ALL crossover k & strategies.
+					if iter == 0 {
+						exp_i, exp_p := oracle_topk_prefix(logits, []bool{}, false, cfg.temperature,
+							tk)
+						sc := unsafe { &SamplerScratch(voidptr(s.scratch_handle)) }
+						for idx := 0; idx < exp_i.len; idx++ {
+							assert unsafe { sc.buf_idxs[idx] } == exp_i[idx]
+							assert math.f64_bits(unsafe { sc.buf_probs[idx] }) == math.f64_bits(exp_p[idx])
+						}
+						unsafe {
+							exp_i.free()
+							exp_p.free()
+						}
+					}
+					got_m := s.sample_with_mask(logits, mask)!
+					exp_m := oracle_sample_quadratic(logits, mask, true, cfg, mut orng)!
+					assert got_m == exp_m
+					if iter == 0 {
+						exp_mi, exp_mp := oracle_topk_prefix(logits, mask, true, cfg.temperature,
+							tk)
+						sc := unsafe { &SamplerScratch(voidptr(s.scratch_handle)) }
+						for idx := 0; idx < exp_mi.len; idx++ {
+							assert unsafe { sc.buf_idxs[idx] } == exp_mi[idx]
+							assert math.f64_bits(unsafe { sc.buf_probs[idx] }) == math.f64_bits(exp_mp[idx])
+						}
+						unsafe {
+							exp_mi.free()
+							exp_mp.free()
+						}
+					}
+				}
+				assert s.sample_next(sync_logits)! == oracle_sample_quadratic(sync_logits,
+					[]bool{}, false, cfg, mut orng)!
+			}
+		}
+	}
+
+	// Edge case: allowed_count = 513, top_k = 512 (k = n - 1, tiny insertion-sort range after 1 cut).
+	mut edge_logits := []f64{len: 513, cap: 513}
+	defer {
+		unsafe { edge_logits.free() }
+	}
+	for i := 0; i < 513; i++ {
+		edge_logits[i] = f64((i * 37) % 513) * 0.01
+	}
+	edge_cfg := SamplerConfig{
+		strategy:           .temperature_top_k
+		temperature:        1.0
+		top_k:              512
+		top_p:              1.0
+		seed:               4242
+		rng_algo:           .pcg32_v1
+		repetition_penalty: 1.0
+	}
+	mut s_edge := new_sampler(edge_cfg)!
+	defer {
+		s_edge.destroy()
+	}
+	mut orng_edge := random.seeded(random.seed_from_u64(edge_cfg.seed), edge_cfg.rng_algo)!
+	for iter := 0; iter < 8; iter++ {
+		assert s_edge.sample_next(edge_logits)! == oracle_sample_quadratic(edge_logits,
+			[]bool{}, false, edge_cfg, mut orng_edge)!
+		if iter == 0 {
+			exp_ei, exp_ep := oracle_topk_prefix(edge_logits, []bool{}, false, edge_cfg.temperature,
+				512)
+			sc_e := unsafe { &SamplerScratch(voidptr(s_edge.scratch_handle)) }
+			for idx := 0; idx < 512; idx++ {
+				assert unsafe { sc_e.buf_idxs[idx] } == exp_ei[idx]
+				assert math.f64_bits(unsafe { sc_e.buf_probs[idx] }) == math.f64_bits(exp_ep[idx])
+			}
+			unsafe {
+				exp_ei.free()
+				exp_ep.free()
+			}
+		}
+	}
+
+	// Both positive (+Inf) and negative (-Inf) scaled-logit overflows fail closed with err_nan_or_inf
+	// across all 3 stochastic paths (heap, introselect, merge) without advancing PRNG state.
+	mut pos_ov := []f64{len: 600, cap: 600}
+	mut neg_ov := []f64{len: 600, cap: 600}
+	mut ov_mask := []bool{len: 600, cap: 600}
+	defer {
+		unsafe {
+			pos_ov.free()
+			neg_ov.free()
+			ov_mask.free()
+		}
+	}
+	for i := 0; i < 600; i++ {
+		ov_mask[i] = true
+	}
+	pos_ov[0] = 1e308
+	neg_ov[0] = -1e308
+	ov_cfgs := [
+		SamplerConfig{
+			strategy:           .temperature_top_k
+			temperature:        1e-10
+			top_k:              64
+			top_p:              1.0
+			seed:               19
+			rng_algo:           .xoshiro256ss_v1
+			repetition_penalty: 1.0
+		},
+		SamplerConfig{
+			strategy:           .temperature_top_k
+			temperature:        1e-10
+			top_k:              512
+			top_p:              1.0
+			seed:               19
+			rng_algo:           .xoshiro256ss_v1
+			repetition_penalty: 1.0
+		},
+		SamplerConfig{
+			strategy:           .temperature_top_p
+			temperature:        1e-10
+			top_k:              0
+			top_p:              0.9
+			seed:               19
+			rng_algo:           .xoshiro256ss_v1
+			repetition_penalty: 1.0
+		},
+	]
+	defer {
+		unsafe { ov_cfgs.free() }
+	}
+	for ocfg in ov_cfgs {
+		mut s_ov := new_sampler(ocfg)!
+		mut s_ref := new_sampler(ocfg)!
+		if _ := s_ov.sample_next(pos_ov) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		if _ := s_ov.sample_next(neg_ov) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		if _ := s_ov.sample_with_mask(neg_ov, ov_mask) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_nan_or_inf
+			errors.destroy_error(err)
+		}
+		// Verify rejected calls never advanced PRNG state: next valid draw matches fresh s_ref.
+		assert s_ov.sample_next(sync_logits)! == s_ref.sample_next(sync_logits)!
+		s_ov.destroy()
+		s_ref.destroy()
+	}
+}
+
+fn test_ad27_heapsort_fallback_subrange() ! {
+	// Directly verify worst-case heapsort_range_desc fallback on a non-zero subrange [5..69) with ties,
+	// AND verify forced depth_limit == 0 fallback inside both introselect_topk and introsort_range_desc.
+	mut sc_hs := SamplerScratch{}
+	sc_hs.ensure_primary(75)!
+	mut ref_idxs := []int{len: 64, cap: 64}
+	mut ref_probs := []f64{len: 64, cap: 64}
+	mut sent_probs := []f64{len: 75, cap: 75}
+	for i := 0; i < 75; i++ {
+		p := f64((i * 17) % 7) * 0.1
+		sent_probs[i] = p
+		unsafe {
+			sc_hs.buf_idxs[i] = i
+			sc_hs.buf_probs[i] = p
+		}
+		if i >= 5 && i < 69 {
+			ref_idxs[i - 5] = i
+			ref_probs[i - 5] = p
+		}
+	}
+	sc_hs.heapsort_range_desc(5, 69)
+	for i := 1; i < 64; i++ {
+		kp := ref_probs[i]
+		ki := ref_idxs[i]
+		mut j := i - 1
+		for j >= 0 && (ref_probs[j] < kp || (ref_probs[j] == kp && ref_idxs[j] > ki)) {
+			ref_probs[j + 1] = ref_probs[j]
+			ref_idxs[j + 1] = ref_idxs[j]
+			j--
+		}
+		ref_probs[j + 1] = kp
+		ref_idxs[j + 1] = ki
+	}
+	// Both ID and probability sentinels outside [5..69) must remain bit-exact untouched.
+	for i := 0; i < 5; i++ {
+		assert unsafe { sc_hs.buf_idxs[i] } == i
+		assert math.f64_bits(unsafe { sc_hs.buf_probs[i] }) == math.f64_bits(sent_probs[i])
+	}
+	for i := 69; i < 75; i++ {
+		assert unsafe { sc_hs.buf_idxs[i] } == i
+		assert math.f64_bits(unsafe { sc_hs.buf_probs[i] }) == math.f64_bits(sent_probs[i])
+	}
+	for i := 0; i < 64; i++ {
+		assert unsafe { sc_hs.buf_idxs[5 + i] } == ref_idxs[i]
+		assert math.f64_bits(unsafe { sc_hs.buf_probs[5 + i] }) == math.f64_bits(ref_probs[i])
+	}
+
+	// Exercise depth_limit == 0 fallback inside introselect_topk_with_limit and introsort_range_desc_with_limit.
+	for i := 0; i < 64; i++ {
+		p := f64(((i + 5) * 17) % 7) * 0.1
+		unsafe {
+			sc_hs.buf_idxs[i] = i + 5
+			sc_hs.buf_probs[i] = p
+		}
+	}
+	sc_hs.introselect_topk_with_limit(64, 30, 0)
+	sc_hs.introsort_range_desc_with_limit(0, 30, 0)
+	for i := 0; i < 30; i++ {
+		assert unsafe { sc_hs.buf_idxs[i] } == ref_idxs[i]
+		assert math.f64_bits(unsafe { sc_hs.buf_probs[i] }) == math.f64_bits(ref_probs[i])
+	}
+
+	sc_hs.free_buffers()
+	unsafe {
+		ref_idxs.free()
+		ref_probs.free()
+		sent_probs.free()
+	}
+}

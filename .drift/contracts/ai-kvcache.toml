@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "ai-kvcache"
-intent = "Verify ai.kvcache: fail-closed KvCacheConfig, checked block-byte overflow, strict cross-tenant and cross-model prefix isolation, pinned block non-eviction, single-release generational CacheLease, and LRU eviction conservation."
+intent = "Verify ai.kvcache: fail-closed KvCacheConfig and RadixPrefixCacheConfig, checked block-byte overflow, strict cross-tenant and cross-model prefix isolation, opt-in contiguous multi-block RadixPrefixCache with unpublished/incomplete exclusion and tenant-local LRU/FIFO leaf eviction, pinned block non-eviction with atomic rollback, single-release generational leases, and eviction conservation."
 
 [use]
 profile = "ai-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["kvcache/kvcache.v"]
+code = ["kvcache/kvcache.v", "kvcache/radix.v"]
 
 [cases.zero-config-fails-closed]
 at = ["unit"]
@@ -89,6 +89,69 @@ then.ok = true
 then.error_code = ""
 then.int_output = 1
 then.bool_output = true
+
+[cases.radix-zero-config-and-spec-mismatch-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "kv_radix_zero_config"
+then.ok = false
+then.error_code = "150301"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.radix-contiguous-multiblock-prefix-reuses-only-published-complete-blocks]
+at = ["unit"]
+writes = []
+when.operation = "kv_radix_contiguous_publish"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.radix-cross-tenant-never-hits-or-evicts-other-tenant]
+at = ["unit"]
+writes = []
+when.operation = "kv_radix_tenant_isolation"
+then.ok = false
+then.error_code = "150304"
+then.category = "limit_exceeded"
+then.int_output = 0
+then.int_secondary = 4
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.radix-lru-and-fifo-evict-deterministic-tenant-local-leaves]
+at = ["unit"]
+writes = []
+when.operation = "kv_radix_lru_fifo_eviction"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.radix-pinned-blocks-never-evicted-and-rejection-is-atomic]
+at = ["unit"]
+writes = []
+when.operation = "kv_radix_pinned_atomic_reject"
+then.ok = false
+then.error_code = "150304"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.bool_output = true
+
+[cases.radix-double-release-and-cross-cache-release-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "kv_radix_lease_safety"
+then.ok = false
+then.error_code = "150305"
+then.category = "conflict"
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:9400f48dc83a"

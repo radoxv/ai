@@ -27,14 +27,21 @@ leaks** across all unit tests, law tests, external probes, and examples.
   created via `run_owned` or `run_timed`, its single-owner `base.resources.Lease`
   (released idempotently in `TensorOutput.destroy()`).
 - **`ai.generate`:** `Sampler` owns lazily allocated C-backed scratch buffers
-  for top-k min-heap and hybrid merge sort, freed idempotently in
-  `Sampler.destroy()` (and by `TokenStream.destroy()`). Because this scratch
-  storage is outside the GC heap, `Sampler.destroy()` is required under both
-  default GC and `-gc none`; use `Sampler.clone()` for independent copies.
-- **`ai.kvcache`:** `CacheLease` is a generational single-release handle
-  identifying `(cache_id, slot_handle, tenant_id)`. Releasing a lease through
-  `kv.release(mut lease)` unpins its blocks and invalidates the handle; double
-  or cross-cache release fails closed with `err_stale_lease` / `err_store_mismatch`.
+  for top-k min-heap, introselect/introsort, and hybrid merge sort, freed
+  idempotently in `Sampler.destroy()` (and by `TokenStream.destroy()`). Because
+  this scratch storage is outside the GC heap, `Sampler.destroy()` is required
+  under both default GC and `-gc none`; use `Sampler.clone()` for independent
+  copies.
+- **`ai.kvcache`:** `CacheLease` and `RadixLease` are generational
+  single-release handles identifying `(cache_id, slot_handle, tenant_id)` (with
+  `RadixLease` also enforcing a monotonic `u64` lease identity across slot
+  generation wraparound). Releasing a lease through `release(mut lease)` unpins
+  its blocks and invalidates the handle; double or cross-cache release fails
+  closed with `err_stale_lease` / `err_store_mismatch`. If `RadixPrefixCache`
+  is destroyed while a `RadixLease` handle is still held, call idempotent
+  `lease.destroy()` to release its owned tenant string. `RadixPrefixCache` owns
+  its flat token pool, edge/namespace tables, per-tenant eviction heaps, and
+  lease slot map, releasing all storage idempotently in `destroy()`.
 - **`ai.serving`:** `ServingScheduler` acquires a `kvcache.CacheLease` on
   `admit` and unconditionally releases it on `complete_request`,
   `cancel_request`, or scheduler teardown.
@@ -56,9 +63,9 @@ leaks** across all unit tests, law tests, external probes, and examples.
   with an internal `sync.Mutex`; revocation takes effect atomically before any
   subsequent `verify_and_consume_permit` check.
 - **All other stateful structures** (`ModelRegistry`, `KvCache`,
-  `ServingScheduler`, `Retriever`, `RunSession`, `ToolRegistry`, `Agent`,
-  `EdgeRouter`, `TinyRuntime`) are single-owner / externally synchronized by
-  default unless explicitly documented otherwise.
+  `RadixPrefixCache`, `ServingScheduler`, `Retriever`, `RunSession`,
+  `ToolRegistry`, `Agent`, `EdgeRouter`, `TinyRuntime`) are single-owner /
+  externally synchronized by default unless explicitly documented otherwise.
 
 ## 4. `-gc none` Implementation Hygiene
 
