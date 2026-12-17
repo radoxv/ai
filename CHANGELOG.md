@@ -3,8 +3,7 @@
 All notable changes to `radoxv/ai` are documented in this file.
 Release timestamps live in Git tags and GitHub Releases.
 
-## [Unreleased]
-
+## 0.3.1
 - **Hardening & fail-closed bug fixes across modules (zero `.drift/` contract drift, 0 ASan/LSan/UBSan/TSan issues under `-gc none`):**
   - **`ai.agents` / `ai.toolcall` / `ai.guard`:** Fail closed when replaying `.failed` `.request_tool` steps instead of treating them as succeeded; bind `approval_required` pauses to the registered tool's declared `effect_kind` and `required_right` via `ToolRegistry.effect_kind_of` / `required_right_of`; select eligible unconsumed, unexpired approvals via `Guard.is_approval_eligible` (supporting repeated identical-effect steps on resume and avoiding borrowed-string use-after-free when `AgentOutcome.destroy()` runs after `Guard.register_approval`); verify caller-supplied approval digest alongside Guard-owned records in `Guard.authorize`; add `ApprovalToken.matches_effect`; enforce `ApprovalIssuerConfig.max_approvals` in `ApprovalIssuer.issue`.
   - **`ai.generate`:** Compute `TokenStream.next_masked` `logprob` over allowed tokens only (preventing `-Inf` from extreme masked-out logits), reject non-finite logprobs fail-closed, release unconsumed budget leases on every non-emitting exit (provider/sampler/decode/overflow errors as well as EOS, `stop_token_ids`, and `stop_sequences`), and make `emitted_text` buffer growth fail closed on overflow.
