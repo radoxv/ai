@@ -19,7 +19,7 @@ accounting.
 - `KvCacheConfig` (`validate() !`)
 - `CacheLease` (`is_valid() bool`, `tenant_id() string`, `block_count() int`, `prefix_hit_blocks() int`)
 - `KvCacheStats` (`used_blocks`, `free_blocks`, `pinned_blocks`, `used_bytes`, `hits`, `misses`, `evictions`, `live_leases`)
-- `KvCache` (`new_kv_cache`, `is_lease_live`, `lease_block_id_at`, `acquire`, `append_tokens`, `release`, `evict_tenant`, `stats`, `destroy`)
+- `KvCache` (`new_kv_cache`, `is_lease_live`, `lease_block_id_at`, `can_acquire_after_releasing`, `acquire`, `append_tokens`, `release`, `evict_tenant`, `stats`, `destroy`)
 - Opt-in block-level radix prefix cache (`kvcache/radix.v`):
   - `RadixPrefixScope` (`validate() !`, `equals`)
   - `RadixPrefixCacheConfig` (`validate() !`)

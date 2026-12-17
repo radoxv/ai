@@ -1360,3 +1360,384 @@ fn test_sandbox_exit_outcomes_fail_closed() ! {
 	}
 	assert prov_state.calls == calls_before_replay
 }
+
+struct WriteToolPlanner {
+mut:
+	step_count int
+}
+
+fn write_tool_planner_fn(self voidptr, ctx &bctx.Context, step int, prompt ai.UntrustedText, last_tool_result ai.UntrustedBytes) !ModelProposal {
+	_ = ctx
+	_ = prompt
+	_ = last_tool_result
+	mut pl := unsafe { &WriteToolPlanner(self) }
+	prov := ai.ProvenanceTag{
+		origin:     .model_output
+		data_class: .internal
+		source_id:  'planner-w'
+		tenant_id:  'tenant-1'
+	}
+	usage := ai.new_token_usage(10, 5, 0, resources.unavailable_cost())!
+	if step < pl.step_count {
+		raw := '{"x":1}'.bytes()
+		defer {
+			unsafe { raw.free() }
+		}
+		key := if step == 0 { 'w-step-0' } else { 'w-step-1' }
+		return new_model_proposal(ModelProposal{
+			kind:            .request_tool
+			idempotency_key: key
+			tool_name:       'write_val'
+			resource_scope:  '/tools/write_val'
+			destination:     'local'
+			raw_args:        raw
+			usage:           usage
+			provenance:      prov
+		})
+	}
+	return new_model_proposal(ModelProposal{
+		kind:            .final_answer
+		idempotency_key: 'w-final'
+		answer_text:     'write-done'
+		usage:           usage
+		provenance:      prov
+	})
+}
+
+fn test_replay_failed_tool_step_and_approval_pause_policy_binding() ! {
+	clk := observe.system_clock_ref(.system_utc)!
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+
+	mut g := guard.new_guard(guard.GuardConfig{
+		tenant_id:       'tenant-1'
+		max_permits:     16
+		max_approvals:   16
+		max_receipts:    16
+		permit_ttl_ns:   60_000_000_000
+		write_approval:  .required
+		egress_approval: .required
+		egress_policy:   guard.EgressPolicy{
+			default_deny:      true
+			max_payload_bytes: 4096
+		}
+		audit_cfg:       security.AuditConfig{
+			max_entries:          32
+			max_identifier_bytes: 64
+			max_detail_bytes:     256
+			redactor:             red_ref
+			clock:                clk
+		}
+		token_budget:    resources.finite_limit(1000)
+		effect_budget:   resources.finite_limit(16)
+		clock:           clk
+	})!
+	defer {
+		g.destroy()
+	}
+
+	mut cap_reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     8
+		max_delegation_depth: 2
+		clock:                clk
+	})!
+	defer {
+		cap_reg.destroy()
+	}
+	// Capability with BOTH read and write rights, plus a read-only capability.
+	rw_cap := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/tools'
+		tenant_id:       'tenant-1'
+		rights:          capabilities.right_read | capabilities.right_write
+		expires_at_unix: 2_000_000_000
+	})!
+	ro_cap := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/tools'
+		tenant_id:       'tenant-1'
+		rights:          capabilities.right_read
+		expires_at_unix: 2_000_000_000
+	})!
+
+	mut a_sc := make_args_schema()!
+	defer {
+		a_sc.destroy()
+	}
+	mut r_sc := make_res_schema()!
+	defer {
+		r_sc.destroy()
+	}
+	mut tc := ToolCounter{}
+	mut reg := toolcall.new_registry(toolcall.ToolRegistryConfig{
+		max_tools:   4
+		json_limits: json.JsonLimits{
+			max_bytes:        4096
+			max_depth:        8
+			max_tokens:       128
+			max_string_bytes: 512
+			max_members:      16
+		}
+	})!
+	defer {
+		reg.destroy()
+	}
+	reg.register(toolcall.ToolSpec{
+		name:              'write_val'
+		version:           '1.0.0'
+		args_schema:       &a_sc
+		result_schema:     &r_sc
+		effect_kind:       .write_data
+		required_right:    capabilities.right_write
+		requires_approval: true
+		max_arg_bytes:     512
+		max_result_bytes:  512
+		handler:           add_tool_handler
+		self:              &tc
+	})!
+
+	td := os.temp_dir()
+	defer {
+		unsafe { td.free() }
+	}
+	jpath_fail := if td.ends_with('/') {
+		'${td}ai_agents_failed_replay_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_agents_failed_replay_${os.getpid()}.jrnl'
+	}
+	jpath_ok := if td.ends_with('/') {
+		'${td}ai_agents_write_approval_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_agents_write_approval_${os.getpid()}.jrnl'
+	}
+	defer {
+		for p in [jpath_fail, jpath_ok] {
+			os.rm(p) or {
+				msg := err.msg()
+				unsafe {
+					err.free()
+					msg.free()
+				}
+			}
+		}
+		unsafe {
+			jpath_fail.free()
+			jpath_ok.free()
+		}
+	}
+	if os.exists(jpath_fail) {
+		os.rm(jpath_fail) or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+	}
+	if os.exists(jpath_ok) {
+		os.rm(jpath_ok) or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+	}
+
+	make_cfg := fn [clk] (p string) runs.RunStoreConfig {
+		return runs.RunStoreConfig{
+			journal_path:         p
+			journal_cfg:          journal.JournalConfig{
+				durability:       pages.DurabilityMode.buffered_write
+				checksum:         codec.ChecksumPolicy.crc32c
+				recovery:         journal.RecoveryMode.strict_fail
+				max_record_bytes: 4096
+				max_total_bytes:  65536
+			}
+			receipt_cfg:          state.ReceiptLedgerConfig{
+				max_entries:       32
+				max_id_bytes:      128
+				max_payload_bytes: 4096
+				capacity_policy:   state.CapacityPolicy.reject_when_full
+			}
+			max_steps:            32
+			max_payload_bytes:    4096
+			global_token_budget:  resources.finite_limit(1000)
+			global_effect_budget: resources.finite_limit(16)
+			clock:                clk
+		}
+	}
+
+	mut ctx := bctx.background()
+	mut prompt := ai.new_owned_untrusted_text('write value', ai.ProvenanceTag{
+		origin:     .user_input
+		data_class: .internal
+		source_id:  'user-w'
+		tenant_id:  'tenant-1'
+	})!
+	defer {
+		prompt.destroy()
+	}
+	principal := security.Principal{
+		subject:   'alice'
+		issuer:    'idp'
+		tenant_id: 'tenant-1'
+	}
+	mut sb := no_sandbox()
+
+	// 1. Read-only capability MUST fail closed (NOT pause with approval_required) and record .failed.
+	rid_fail := runs.RunId{
+		tenant_id: 'tenant-1'
+		id:        'run-fail-replay'
+	}
+	cfg_fail := make_cfg(jpath_fail)
+	mut sess_fail := runs.open_run(&ctx, rid_fail, cfg_fail)!
+	mut pl1 := WriteToolPlanner{
+		step_count: 1
+	}
+	mut ag1 := new_agent(AgentConfig{
+		max_steps:      4
+		max_tool_calls: 4
+		token_budget:   resources.finite_limit(200)
+		clock:          clk
+	}, PlannerRef{
+		self:       &pl1
+		plan_fn:    write_tool_planner_fn
+		planner_id: 'pl-w1'
+	})!
+	defer {
+		ag1.destroy()
+	}
+
+	if mut bad_out := ag1.run(mut ctx, AgentRequest{
+		run_id:     rid_fail
+		principal:  principal
+		prompt:     prompt
+		capability: ro_cap
+	}, mut g, mut cap_reg, mut reg, mut sess_fail, mut sb) {
+		bad_out.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_planner_failed
+		errors.destroy_error(err)
+	}
+	rec_f := sess_fail.lookup_recorded('w-step-0') or {
+		assert false
+		return
+	}
+	assert rec_f.status == .failed
+	assert tc.calls == 0
+	sess_fail.close()!
+	sess_fail.destroy()
+
+	// 2. Reopen journal: replaying the recorded .failed tool step MUST fail closed, never succeed!
+	mut sess_fail2 := runs.open_run(&ctx, rid_fail, cfg_fail)!
+	defer {
+		sess_fail2.close() or {}
+		sess_fail2.destroy()
+	}
+	if mut replay_out := ag1.run(mut ctx, AgentRequest{
+		run_id:     rid_fail
+		principal:  principal
+		prompt:     prompt
+		capability: rw_cap
+	}, mut g, mut cap_reg, mut reg, mut sess_fail2, mut sb) {
+		replay_out.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_planner_failed
+		errors.destroy_error(err)
+	}
+	assert tc.calls == 0
+
+	// 3. With rw_cap, approval pause MUST emit pending_approval with exact .write_data & right_write,
+	//    and minting directly from pause_out.pending_approval MUST authorize execution!
+	rid_ok := runs.RunId{
+		tenant_id: 'tenant-1'
+		id:        'run-write-ok'
+	}
+	cfg_ok := make_cfg(jpath_ok)
+	mut sess_ok := runs.open_run(&ctx, rid_ok, cfg_ok)!
+	defer {
+		sess_ok.close() or {}
+		sess_ok.destroy()
+	}
+	mut pl2 := WriteToolPlanner{
+		step_count: 2
+	}
+	mut ag2 := new_agent(AgentConfig{
+		max_steps:      4
+		max_tool_calls: 4
+		token_budget:   resources.finite_limit(200)
+		clock:          clk
+	}, PlannerRef{
+		self:       &pl2
+		plan_fn:    write_tool_planner_fn
+		planner_id: 'pl-w2'
+	})!
+	defer {
+		ag2.destroy()
+	}
+
+	mut pause1 := ag2.run(mut ctx, AgentRequest{
+		run_id:     rid_ok
+		principal:  principal
+		prompt:     prompt
+		capability: rw_cap
+	}, mut g, mut cap_reg, mut reg, mut sess_ok, mut sb)!
+	assert !pause1.completed
+	assert pause1.stop_reason == .approval_required
+	assert pause1.has_pending_approval
+	assert pause1.pending_approval.kind == .write_data
+	assert pause1.pending_approval.required_capability_right == capabilities.right_write
+
+	mut issuer := guard.new_approval_issuer(guard.ApprovalIssuerConfig{
+		issuer_id:     'ops-w'
+		tenant_id:     'tenant-1'
+		max_approvals: 4
+		clock:         clk
+	}, g.guard_id())!
+	ap1 := issuer.issue(pause1.pending_approval)!
+	g.register_approval(ap1)!
+	pause1.destroy()
+
+	// Step 0 runs with ap1, then step 1 pauses for its own approval.
+	ap_list1 := [ap1]
+	defer {
+		unsafe { (&array(&ap_list1)).free() }
+	}
+	mut pause2 := ag2.run(mut ctx, AgentRequest{
+		run_id:     rid_ok
+		principal:  principal
+		prompt:     prompt
+		capability: rw_cap
+		approvals:  ap_list1
+	}, mut g, mut cap_reg, mut reg, mut sess_ok, mut sb)!
+	assert !pause2.completed
+	assert pause2.stop_reason == .approval_required
+	assert pause2.has_pending_approval
+	assert tc.calls == 1
+	ap2 := issuer.issue(pause2.pending_approval)!
+	g.register_approval(ap2)!
+	pause2.destroy()
+
+	// Providing both [ap1, ap2] on resume: step 0 replays from journal, step 1 uses ap2!
+	ap_list2 := [ap1, ap2]
+	defer {
+		unsafe { (&array(&ap_list2)).free() }
+	}
+	mut final_out := ag2.run(mut ctx, AgentRequest{
+		run_id:     rid_ok
+		principal:  principal
+		prompt:     prompt
+		capability: rw_cap
+		approvals:  ap_list2
+	}, mut g, mut cap_reg, mut reg, mut sess_ok, mut sb)!
+	assert final_out.completed
+	assert final_out.stop_reason == .completed
+	assert final_out.replayed_steps == 1
+	assert final_out.tool_calls_executed == 1
+	assert tc.calls == 2
+	final_out.destroy()
+}

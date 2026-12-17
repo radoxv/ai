@@ -1162,3 +1162,241 @@ fn test_ad27_heapsort_fallback_subrange() ! {
 		sent_probs.free()
 	}
 }
+
+struct FailingNextLogitsGen {
+mut:
+	mode int // 0 = error, 1 = bad count
+}
+
+fn failing_next_logits_fn(self voidptr, ctx &bctx.Context, step u32, history []tokenizer.TokenId, mut dst []f64) !int {
+	_ = ctx
+	_ = step
+	_ = history
+	_ = dst
+	g := unsafe { &FailingNextLogitsGen(self) }
+	if g.mode == 0 {
+		return errors.new_literal(err_provider_failed, .unavailable, 'injected provider error')
+	}
+	return 1 // wrong vocab_size (expected 5)
+}
+
+fn test_masked_stream_logprob_finite_and_provider_error_releases_budget() ! {
+	mut tok_box := []tokenizer.Tokenizer{len: 1, cap: 1}
+	tok_box[0] = make_gen_tokenizer()
+	tok_ref := unsafe { &tok_box[0] }
+	defer {
+		tok_box[0].destroy()
+		unsafe { tok_box.free() }
+	}
+	prompt := [tokenizer.TokenId(0)]
+	defer {
+		unsafe { prompt.free() }
+	}
+	ctx := bctx.background()
+
+	// 1. Masked sampling with extreme disallowed logit [1e308, -1e308, ...] MUST yield finite logprob
+	//    computed over allowed tokens (not -Inf from masked-out tokens).
+	r_ext := [1e308, -1e308, -1e308, -1e308, -1e308]
+	rows_ext := [r_ext]
+	defer {
+		unsafe {
+			r_ext.free()
+			rows_ext.free()
+		}
+	}
+	mut gen_ext_box := []LogitTableGenerator{len: 1, cap: 1}
+	gen_ext_box[0] = new_logit_table_generator(rows_ext, 5, 'table-masked-ext')!
+	gen_ext_ref := unsafe { &gen_ext_box[0] }
+	defer {
+		gen_ext_box[0].destroy()
+		unsafe { gen_ext_box.free() }
+	}
+	opts := GenerationOptions{
+		max_new_tokens:    4
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_mask_box := []TokenStream{len: 1, cap: 1}
+	st_mask_box[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_ext_ref),
+		opts)!
+	defer {
+		st_mask_box[0].destroy()
+		unsafe { st_mask_box.free() }
+	}
+	mut bud1 := make_gen_budget(4)
+	defer {
+		bud1.destroy()
+	}
+	mask := [false, true, false, false, false]
+	defer {
+		unsafe { mask.free() }
+	}
+	mut ch, has_more := st_mask_box[0].next_masked(&ctx, mask, mut bud1)!
+	defer {
+		ch.destroy()
+	}
+	assert has_more
+	assert ch.token_id == tokenizer.TokenId(1)
+	assert math.is_finite(ch.logprob)
+	assert math.abs(ch.logprob) < 1e-12
+
+	// 2. Provider failure / wrong logit count MUST release the unconsumed budget lease immediately.
+	mut bud_shared := make_gen_budget(1)
+	defer {
+		bud_shared.destroy()
+	}
+	mut fg := FailingNextLogitsGen{
+		mode: 0
+	}
+	fg_ref := TokenGeneratorRef{
+		self:           voidptr(&fg)
+		next_logits_fn: failing_next_logits_fn
+		vocab_size:     5
+		provider_id:    'fail-gen'
+	}
+	mut st_fail1 := []TokenStream{len: 1, cap: 1}
+	st_fail1[0] = new_token_stream(prompt, tok_ref, fg_ref, opts)!
+	defer {
+		st_fail1[0].destroy()
+		unsafe { st_fail1.free() }
+	}
+	if _, _ := st_fail1[0].next(&ctx, mut bud_shared) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	// Shared budget of 1 must still be available without closing st_fail1.
+	mut probe1 := bud_shared.acquire(1)!
+	probe1.release()
+
+	fg.mode = 1
+	mut st_fail2 := []TokenStream{len: 1, cap: 1}
+	st_fail2[0] = new_token_stream(prompt, tok_ref, fg_ref, opts)!
+	defer {
+		st_fail2[0].destroy()
+		unsafe { st_fail2.free() }
+	}
+	if _, _ := st_fail2[0].next(&ctx, mut bud_shared) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	mut probe2 := bud_shared.acquire(1)!
+	probe2.release()
+
+	// 3. Non-emitting normal stops (EOS, stop_token_ids, stop_sequences) MUST also release
+	//    their unconsumed budget lease immediately before close/destroy.
+	r_eos := [0.0, 0.0, 0.0, 5.0, 0.0] // token 3 ("END")
+	rows_eos := [r_eos]
+	defer {
+		unsafe {
+			r_eos.free()
+			rows_eos.free()
+		}
+	}
+	mut gen_eos_box := []LogitTableGenerator{len: 1, cap: 1}
+	gen_eos_box[0] = new_logit_table_generator(rows_eos, 5, 'table-eos-bud')!
+	gen_eos_ref := unsafe { &gen_eos_box[0] }
+	defer {
+		gen_eos_box[0].destroy()
+		unsafe { gen_eos_box.free() }
+	}
+
+	// 3a. eos_token
+	opts_eos := GenerationOptions{
+		max_new_tokens:    4
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		eos_token_id:      tokenizer.TokenId(3)
+		has_eos_token:     true
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_eos_b := []TokenStream{len: 1, cap: 1}
+	st_eos_b[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_eos_ref),
+		opts_eos)!
+	defer {
+		st_eos_b[0].destroy()
+		unsafe { st_eos_b.free() }
+	}
+	_, more_eos := st_eos_b[0].next(&ctx, mut bud_shared)!
+	assert !more_eos && st_eos_b[0].stop_reason() == .eos_token
+	mut probe3 := bud_shared.acquire(1)!
+	probe3.release()
+
+	// 3b. stop_token_ids
+	stop_ids := [tokenizer.TokenId(3)]
+	defer {
+		unsafe { stop_ids.free() }
+	}
+	opts_sid := GenerationOptions{
+		max_new_tokens:    4
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		stop_token_ids:    stop_ids
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_sid_b := []TokenStream{len: 1, cap: 1}
+	st_sid_b[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_eos_ref),
+		opts_sid)!
+	defer {
+		st_sid_b[0].destroy()
+		unsafe { st_sid_b.free() }
+	}
+	_, more_sid := st_sid_b[0].next(&ctx, mut bud_shared)!
+	assert !more_sid && st_sid_b[0].stop_reason() == .eos_token
+	mut probe4 := bud_shared.acquire(1)!
+	probe4.release()
+
+	// 3c. stop_sequences
+	stop_seqs := ['END']
+	defer {
+		unsafe { (&array(&stop_seqs)).free() }
+	}
+	opts_sseq := GenerationOptions{
+		max_new_tokens:    4
+		max_prompt_tokens: 16
+		max_time_ms:       5000
+		stop_sequences:    stop_seqs
+		sampler:           greedy_sampler_cfg()
+		stream_buffer_cap: 64
+	}
+	mut st_sseq_b := []TokenStream{len: 1, cap: 1}
+	st_sseq_b[0] = new_token_stream(prompt, tok_ref, logit_table_generator_ref(gen_eos_ref),
+		opts_sseq)!
+	defer {
+		st_sseq_b[0].destroy()
+		unsafe { st_sseq_b.free() }
+	}
+	_, more_sseq := st_sseq_b[0].next(&ctx, mut bud_shared)!
+	assert !more_sseq && st_sseq_b[0].stop_reason() == .stop_sequence
+	mut probe5 := bud_shared.acquire(1)!
+	probe5.release()
+
+	// 4. Emitted buffer growth and GenerationOptions.stream_buffer_cap enforce allocation headroom ceiling.
+	bad_opts := GenerationOptions{
+		...opts
+		stream_buffer_cap: max_int
+	}
+	if _ := bad_opts.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	near_half := max_emitted_buffer_bytes / 2 + 1
+	n_ok, cap_ok := checked_next_emitted_cap(near_half, near_half, 1)!
+	assert n_ok == near_half + 1
+	assert cap_ok <= max_emitted_buffer_bytes
+	if _, _ := checked_next_emitted_cap(max_emitted_buffer_bytes, max_emitted_buffer_bytes, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}

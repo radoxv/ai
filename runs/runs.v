@@ -394,6 +394,16 @@ fn free_stored_step(st StoredStep) {
 	free_bytes(st.payload)
 }
 
+fn digests_match_optional(a inspect.Digest, b inspect.Digest) bool {
+	if !a.is_valid() && !b.is_valid() {
+		return true
+	}
+	if !a.is_valid() || !b.is_valid() {
+		return false
+	}
+	return a.equal(b)
+}
+
 fn (mut s RunSession) append_stored_step(st StoredStep) {
 	if s.steps.len < s.steps.cap {
 		s.steps << st
@@ -463,7 +473,7 @@ pub fn (c RunStoreConfig) validate() ! {
 	}
 }
 
-fn replay_journal_records(ctx &bctx.Context, run_id RunId, mut jrn journal.Journal, mut ledger state.ReceiptLedger, mut token_quota resources.Quota, mut effect_quota resources.Quota, mut steps []StoredStep) !bool {
+fn replay_journal_records(ctx &bctx.Context, run_id RunId, max_steps int, max_payload_bytes int, mut jrn journal.Journal, mut ledger state.ReceiptLedger, mut token_quota resources.Quota, mut effect_quota resources.Quota, mut steps []StoredStep) !bool {
 	cur_val := jrn.replay_from(1) or { return map_journal_err(err) }
 	mut cur := unsafe { &journal.ReplayCursor(malloc(int(sizeof(journal.ReplayCursor)))) }
 	unsafe {
@@ -720,6 +730,34 @@ fn replay_journal_records(ctx &bctx.Context, run_id RunId, mut jrn journal.Journ
 			rec.destroy()
 			unsafe { free(rec) }
 
+			if !ai.is_safe_id(key) || !ai.is_safe_id(prov_src) || !ai.is_safe_id(prov_ten) {
+				free_str(key)
+				free_str(prov_src)
+				free_str(prov_ten)
+				free_bytes(payload)
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid identifier in step record')
+			}
+			if prov_ten != run_id.tenant_id {
+				free_str(key)
+				free_str(prov_src)
+				free_str(prov_ten)
+				free_bytes(payload)
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_tenant_mismatch, .conflict, 'step provenance tenant_id mismatch during replay')
+			}
+			if payload.len > max_payload_bytes {
+				free_str(key)
+				free_str(prov_src)
+				free_str(prov_ten)
+				free_bytes(payload)
+				cur.destroy()
+				unsafe { free(cur) }
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'step payload exceeds max_payload_bytes during replay')
+			}
+
 			step_kind := unsafe { StepKind(kind_val) }
 			step_status := unsafe { StepStatus(status_val) }
 			err_code := int(i64(err_code_u))
@@ -731,8 +769,17 @@ fn replay_journal_records(ctx &bctx.Context, run_id RunId, mut jrn journal.Journ
 				}
 			}
 			if existing_idx >= 0 {
-				if steps[existing_idx].status == .uncertain
-					&& (step_status == .succeeded || step_status == .failed) {
+				ex := steps[existing_idx]
+				if ex.status == .uncertain
+					&& (step_status == .succeeded || step_status == .failed)
+					&& ex.kind == step_kind
+					&& digests_match_optional(ex.request_digest, req_dig)
+					&& ex.tokens_used == tok_used && ex.effects_used == eff_used
+					&& ex.provenance.origin == unsafe { ai.TrustOrigin(prov_origin) }
+					&& ex.provenance.data_class == unsafe { ai.DataClass(prov_class) }
+					&& ex.provenance.source_id == prov_src
+					&& ex.provenance.tenant_id == prov_ten
+					&& digests_match_optional(ex.provenance.content_digest, prov_dig) {
 					ledger.reconcile(key, to_receipt_status(step_status), 1, err_code, payload) or {
 						free_str(key)
 						free_str(prov_src)
@@ -761,6 +808,15 @@ fn replay_journal_records(ctx &bctx.Context, run_id RunId, mut jrn journal.Journ
 					return errors.new_literal(err_corrupt_journal, .corrupt, 'invalid duplicate step record during replay')
 				}
 			} else {
+				if steps.len >= max_steps {
+					free_str(key)
+					free_str(prov_src)
+					free_str(prov_ten)
+					free_bytes(payload)
+					cur.destroy()
+					unsafe { free(cur) }
+					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'step count exceeds max_steps during replay')
+				}
 				if tok_used > 0 {
 					tok_ok := token_quota.try_acquire(tok_used) or {
 						free_str(key)
@@ -915,8 +971,8 @@ fn open_or_resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig, requi
 	}
 	mut steps := []StoredStep{cap: 16}
 
-	saw_header := replay_journal_records(ctx, run_id, mut *jrn, mut *ledger, mut *token_quota,
-		mut *effect_quota, mut steps) or {
+	saw_header := replay_journal_records(ctx, run_id, cfg.max_steps, cfg.max_payload_bytes, mut
+		*jrn, mut *ledger, mut *token_quota, mut *effect_quota, mut steps) or {
 		jrn.destroy()
 		unsafe { free(jrn) }
 		ledger.destroy()
@@ -1086,14 +1142,14 @@ fn (mut s RunSession) acquire_budgets(tokens_used u64, effects_used u64) ! {
 	if effects_used > 0 {
 		eff_ok := s.effect_quota.try_acquire(effects_used) or {
 			if tokens_used > 0 {
-				s.token_quota.release(tokens_used) or {}
+				s.token_quota.release(tokens_used) or { errors.destroy_error(err) }
 			}
 			errors.destroy_error(err)
 			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'global effect budget exceeded')
 		}
 		if !eff_ok {
 			if tokens_used > 0 {
-				s.token_quota.release(tokens_used) or {}
+				s.token_quota.release(tokens_used) or { errors.destroy_error(err) }
 			}
 			return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'global effect budget exceeded')
 		}
@@ -1102,10 +1158,10 @@ fn (mut s RunSession) acquire_budgets(tokens_used u64, effects_used u64) ! {
 
 fn (mut s RunSession) release_budgets(tokens_used u64, effects_used u64) {
 	if tokens_used > 0 {
-		s.token_quota.release(tokens_used) or {}
+		s.token_quota.release(tokens_used) or { errors.destroy_error(err) }
 	}
 	if effects_used > 0 {
-		s.effect_quota.release(effects_used) or {}
+		s.effect_quota.release(effects_used) or { errors.destroy_error(err) }
 	}
 }
 

@@ -403,6 +403,187 @@ pub fn (c &KvCache) lease_block_id_at(lease CacheLease, index int) !int {
 	return rec.block_ids[index]
 }
 
+// can_acquire_after_releasing reports whether acquire(key, total_tokens) can succeed after
+// releasing victim without mutating cache state, LRU recency, or statistics.
+pub fn (c &KvCache) can_acquire_after_releasing(victim CacheLease, key PrefixKey, total_tokens u32) bool {
+	if !c.initialized || total_tokens == 0 || !victim.initialized || victim.cache_id != c.cache_id {
+		return false
+	}
+	key.validate() or {
+		errors.destroy_error(err)
+		return false
+	}
+	victim_rec := c.lease_slots.get(victim.slot) or { return false }
+	btoks := u64(c.cfg.block_spec.block_tokens)
+	needed_u64 := (u64(total_tokens) + btoks - 1) / btoks
+	max_by_bytes := c.cfg.max_total_bytes / c.block_bytes
+	eff_max := if max_by_bytes < u64(c.cfg.max_blocks) {
+		int(max_by_bytes)
+	} else {
+		c.cfg.max_blocks
+	}
+	if needed_u64 > u64(eff_max) {
+		return false
+	}
+	needed_blocks := int(needed_u64)
+
+	mut post_pin := []int{len: c.blocks.len, cap: c.blocks.len}
+	mut post_occ := []bool{len: c.blocks.len, cap: c.blocks.len}
+	unsafe {
+		post_pin.flags.set(.noslices)
+		post_occ.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			if post_pin.cap > 0 {
+				post_pin.free()
+			}
+			if post_occ.cap > 0 {
+				post_occ.free()
+			}
+		}
+	}
+	for i := 0; i < c.blocks.len; i++ {
+		post_pin[i] = c.blocks[i].pin_count
+		post_occ[i] = c.blocks[i].occupied
+	}
+	for bid in victim_rec.block_ids {
+		if bid >= 0 && bid < c.blocks.len && post_pin[bid] > 0 {
+			post_pin[bid]--
+			if post_pin[bid] == 0
+				&& (!c.blocks[bid].has_prefix || c.cfg.eviction == .reject_when_full) {
+				post_occ[bid] = false
+			}
+		}
+	}
+
+	// Verify tenant ceiling on the post-release state.
+	mut tenant_ok := false
+	mut distinct := []string{cap: c.cfg.max_tenants}
+	defer {
+		if distinct.cap > 0 {
+			unsafe { distinct.free() }
+		}
+	}
+	mut it := c.lease_slots.iter()
+	for {
+		entry := it.next() or { break }
+		if entry.handle == victim.slot {
+			continue
+		}
+		tid := entry.value.tenant_id
+		if tid == key.tenant_id {
+			tenant_ok = true
+			break
+		}
+		mut found := false
+		for d in distinct {
+			if d == tid {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if distinct.len >= c.cfg.max_tenants {
+				return false
+			}
+			distinct << clone_str_owned(tid)
+		}
+	}
+	if !tenant_ok {
+		for i := 0; i < c.blocks.len; i++ {
+			if post_occ[i] && c.blocks[i].has_prefix {
+				tid := c.blocks[i].prefix_key.tenant_id
+				if tid == key.tenant_id {
+					tenant_ok = true
+					break
+				}
+				mut found := false
+				for d in distinct {
+					if d == tid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					if distinct.len >= c.cfg.max_tenants {
+						return false
+					}
+					distinct << clone_str_owned(tid)
+				}
+			}
+		}
+	}
+	if !tenant_ok && distinct.len >= c.cfg.max_tenants {
+		return false
+	}
+
+	prefix_blocks_wanted := int(u64(key.prefix_tokens) / btoks)
+	max_prefix_hits := if prefix_blocks_wanted < needed_blocks {
+		prefix_blocks_wanted
+	} else {
+		needed_blocks
+	}
+	mut matched_ids := []int{cap: needed_blocks}
+	unsafe { matched_ids.flags.set(.noslices) }
+	defer {
+		if matched_ids.cap > 0 {
+			unsafe { matched_ids.free() }
+		}
+	}
+	if max_prefix_hits > 0 {
+		for ord := 0; ord < max_prefix_hits; ord++ {
+			mut found_idx := -1
+			for i := 0; i < c.blocks.len; i++ {
+				if post_occ[i] && c.blocks[i].has_prefix
+					&& c.blocks[i].prefix_ordinal == ord
+					&& c.blocks[i].prefix_key.equals(key) {
+					mut dup := false
+					for m in matched_ids {
+						if m == i {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						found_idx = i
+						break
+					}
+				}
+			}
+			if found_idx < 0 {
+				break
+			}
+			matched_ids << found_idx
+		}
+	}
+	extra_needed := needed_blocks - matched_ids.len
+	mut free_cnt := 0
+	mut unpinned_cnt := 0
+	for i := 0; i < c.blocks.len; i++ {
+		if !post_occ[i] {
+			free_cnt++
+			continue
+		}
+		if post_pin[i] == 0 {
+			mut is_excl := false
+			for ex in matched_ids {
+				if ex == i {
+					is_excl = true
+					break
+				}
+			}
+			if !is_excl {
+				unpinned_cnt++
+			}
+		}
+	}
+	if free_cnt >= extra_needed {
+		return true
+	}
+	return c.cfg.eviction != .reject_when_full && free_cnt + unpinned_cnt >= extra_needed
+}
+
 // acquire pins blocks for total_tokens, reusing matching same-tenant/model prefixes when present.
 pub fn (mut c KvCache) acquire(key PrefixKey, total_tokens u32) !CacheLease {
 	if !c.initialized {

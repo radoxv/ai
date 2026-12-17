@@ -547,3 +547,198 @@ fn test_teardown_releases_queued_and_active_leases() {
 	assert kv.stats().live_leases == 0
 	assert kv.stats().pinned_blocks == 0
 }
+
+fn test_shedding_is_atomic_when_incoming_kv_acquire_fails_and_joules_overflow_fails_closed() {
+	// 1. Atomic shedding: queue full (1), KV max_blocks = 2 (block_tokens=16 => 32 tokens total).
+	//    Existing req 10 uses 4 tokens (1 block). Incoming high-prio req 11 needs 40 tokens (3 blocks > KV cap).
+	//    admit(req 11) MUST fail with err_kv_failed WITHOUT shedding/canceling req 10!
+	mut kv := kvcache.new_kv_cache(make_kv_cfg(2)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		kv.destroy()
+	}
+	qcfg := stats.QuantileConfig{
+		k:    32
+		seed: 11
+	}
+	mut sched := new_scheduler(make_policy(1, 1, 16, .shed_lowest_priority, .fifo), qcfg, mut
+		kv) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		sched.destroy()
+	}
+	mut clk := ClockBox{
+		now_ns: 1_000_000
+	}
+	now_ns := clk.now_ns
+	ctx := make_test_ctx(mut clk)
+
+	_ = sched.admit(&ctx, make_req(10, 't-low', 1, 2, 2, now_ns, now_ns + 50_000_000)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert sched.queued_len() == 1
+	assert kv.stats().live_leases == 1
+	kv_before := kv.stats()
+
+	// Oversized higher-priority request (40 tokens > 32-token KV capacity) must fail atomically
+	// without mutating queue, canceled_total, or KV cache counters/leases.
+	if _ := sched.admit(&ctx, make_req(11, 't-high', 9, 20, 20, now_ns, now_ns + 50_000_000)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_kv_failed
+		errors.destroy_error(err)
+	}
+	assert sched.queued_len() == 1
+	kv_after := kv.stats()
+	assert kv_after.live_leases == kv_before.live_leases
+	assert kv_after.used_blocks == kv_before.used_blocks
+	assert kv_after.hits == kv_before.hits
+	assert kv_after.misses == kv_before.misses
+	assert kv_after.evictions == kv_before.evictions
+	rep0 := sched.metrics() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep0.canceled_total == 0
+	assert rep0.rejected_total == 1
+
+	// Verify req 10 is still intact and can be promoted and executed.
+	mut b := sched.next_batch(now_ns + 1000) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert b.len() == 1
+	id0 := b.request_id_at(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert id0 == 10
+	b.destroy()
+
+	// 2. Energy accumulation overflow to +Inf MUST fail closed without mutating state.
+	sched.record_prefill_done(10, now_ns + 2_000_000, 1e308) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if _ := sched.record_decode_token(10, now_ns + 3_000_000, 1e308) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	rep1 := sched.metrics() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.is_finite(rep1.joules_per_token)
+
+	// 3. Full-KV shedding success: victim occupies all 2 blocks (32 tokens), incoming fits in 2 blocks.
+	mut kv_full := kvcache.new_kv_cache(make_kv_cfg(2)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		kv_full.destroy()
+	}
+	mut sched_full := new_scheduler(make_policy(1, 1, 32, .shed_lowest_priority, .fifo), qcfg, mut
+		kv_full) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		sched_full.destroy()
+	}
+	_ = sched_full.admit(&ctx, make_req(20, 't-low', 1, 16, 16, now_ns, now_ns + 50_000_000)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert kv_full.stats().used_blocks == 2
+	id21 := sched_full.admit(&ctx, make_req(21, 't-high', 8, 16, 16, now_ns, now_ns + 50_000_000)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert id21 == 21
+	assert sched_full.queued_len() == 1
+	assert kv_full.stats().live_leases == 1
+	rep_full := sched_full.metrics() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_full.canceled_total == 1
+	assert rep_full.admitted_total == 2
+
+	// 4. Active + victim contention: 2-block KV cache; active req 30 holds 1 block (16 tokens),
+	//    queued victim req 31 holds 1 block (16 tokens). Incoming req 32 needs 2 blocks (32 tokens):
+	//    fits global KV cap, but CANNOT fit after releasing req 31 because req 30 stays pinned.
+	//    MUST fail closed without mutating req 30, req 31, canceled_total, or KvCacheStats!
+	mut kv_cont := kvcache.new_kv_cache(make_kv_cfg(2)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		kv_cont.destroy()
+	}
+	mut sched_cont := new_scheduler(make_policy(1, 1, 32, .shed_lowest_priority, .fifo), qcfg, mut
+		kv_cont) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		sched_cont.destroy()
+	}
+	_ = sched_cont.admit(&ctx, make_req(30, 't-act', 5, 8, 8, now_ns, now_ns + 50_000_000)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut b_cont := sched_cont.next_batch(now_ns + 1000) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	b_cont.destroy()
+	assert sched_cont.active_len() == 1
+	_ = sched_cont.admit(&ctx, make_req(31, 't-vic', 1, 8, 8, now_ns, now_ns + 50_000_000)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert sched_cont.queued_len() == 1
+	cont_kv_before := kv_cont.stats()
+	if _ := sched_cont.admit(&ctx, make_req(32, 't-high', 9, 16, 16, now_ns, now_ns + 50_000_000)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_kv_failed
+		errors.destroy_error(err)
+	}
+	assert sched_cont.active_len() == 1
+	assert sched_cont.queued_len() == 1
+	assert kv_cont.stats() == cont_kv_before
+	rep_cont := sched_cont.metrics() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_cont.canceled_total == 0
+	assert rep_cont.rejected_total == 1
+}

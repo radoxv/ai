@@ -656,3 +656,32 @@ fn test_ad25_compact_trie_differential_oracle_specials_and_precedence() ! {
 	assert large_ids[1] == TokenId(4095)
 	assert large_ids[2] == TokenId(1234)
 }
+
+fn test_stream_decoder_nil_tokenizer_fails_closed() ! {
+	mut sd := new_stream_decoder(16)!
+	defer {
+		sd.destroy()
+	}
+	mut dst := []u8{len: 16, cap: 16}
+	defer {
+		unsafe { dst.free() }
+	}
+	nil_tok := unsafe { &Tokenizer(nil) }
+	if _ := sd.push_token(nil_tok, TokenId(0), mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	// Safe decoded-byte ceiling rejects totals exceeding max_decoded_bytes (leaving headroom for NUL + array overhead).
+	assert checked_add_decoded_bytes(max_decoded_bytes - 10, 10)! == max_decoded_bytes
+	if _ := checked_add_decoded_bytes(max_decoded_bytes, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+}

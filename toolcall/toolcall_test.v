@@ -575,4 +575,13 @@ fn test_receipt_capacity_exhaustion_fails_before_handler() ! {
 		errors.destroy_error(err)
 	}
 	assert hc.calls == 1
+
+	// Policy metadata accessors return declared values for registered tools and none for unknown/uninitialized.
+	assert reg.effect_kind_of('add_one') or { guard.EffectKind.unset } == .tool_invoke
+	assert reg.required_right_of('add_one') or { u32(0) } == capabilities.right_exec
+	assert reg.effect_kind_of('missing_tool') == none
+	assert reg.required_right_of('missing_tool') == none
+	uninit_reg := ToolRegistry{}
+	assert uninit_reg.effect_kind_of('add_one') == none
+	assert uninit_reg.required_right_of('add_one') == none
 }

@@ -122,12 +122,13 @@ pub:
 // ApprovalIssuer mints non-replayable operational ApprovalTokens separately from execution callers.
 pub struct ApprovalIssuer {
 mut:
-	initialized bool
-	issuer_id   string
-	tenant_id   string
-	guard_id    u64
-	next_id     u64
-	clock       observe.ClockRef
+	initialized   bool
+	issuer_id     string
+	tenant_id     string
+	guard_id      u64
+	max_approvals int
+	next_id       u64
+	clock         observe.ClockRef
 }
 
 // ApprovalToken is a single-use, non-replayable operational approval bound to the full canonical effect digest.
@@ -473,16 +474,20 @@ pub fn new_approval_issuer(cfg ApprovalIssuerConfig, target_guard_id u64) !Appro
 		return errors.new_literal(err_invalid_input, .invalid_input, 'target_guard_id must be nonzero')
 	}
 	return ApprovalIssuer{
-		initialized: true
-		issuer_id:   cfg.issuer_id
-		tenant_id:   cfg.tenant_id
-		guard_id:    target_guard_id
-		next_id:     1
-		clock:       cfg.clock
+		initialized:   true
+		issuer_id:     cfg.issuer_id
+		tenant_id:     cfg.tenant_id
+		guard_id:      target_guard_id
+		max_approvals: cfg.max_approvals
+		next_id:       1
+		clock:         cfg.clock
 	}
 }
 
 // issue mints a single-use ApprovalToken bound to the full canonical effect digest.
+// Note: ApprovalToken borrows subject/action string views from req until registered via
+// Guard.register_approval (which deep-clones them); callers must register the token before
+// destroying an owned ApprovalRequest (such as AgentOutcome.pending_approval).
 pub fn (mut i ApprovalIssuer) issue(req ApprovalRequest) !ApprovalToken {
 	if !i.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized approval issuer')
@@ -490,6 +495,9 @@ pub fn (mut i ApprovalIssuer) issue(req ApprovalRequest) !ApprovalToken {
 	req.validate()!
 	if req.principal.tenant_id != i.tenant_id {
 		return errors.new_literal(err_approval_invalid, .conflict, 'approval request tenant mismatch')
+	}
+	if i.next_id - 1 >= u64(i.max_approvals) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'approval issuer capacity exceeded')
 	}
 	digest := compute_effect_digest(req.principal, req.action, req.kind, req.resource_scope,
 		req.destination, req.data_class, req.estimated_cost, req.required_capability_right,
@@ -508,7 +516,7 @@ pub fn (mut i ApprovalIssuer) issue(req ApprovalRequest) !ApprovalToken {
 		guard_id:      i.guard_id
 		issuer_id:     i.issuer_id
 		subject:       req.principal.subject
-		tenant_id:     req.principal.tenant_id
+		tenant_id:     i.tenant_id
 		action:        req.action
 		effect_digest: digest
 		expires_at_ns: now_ns + req.ttl_ns
@@ -519,6 +527,23 @@ pub fn (mut i ApprovalIssuer) issue(req ApprovalRequest) !ApprovalToken {
 // is_valid reports whether ApprovalToken is initialized with a valid effect digest.
 pub fn (t ApprovalToken) is_valid() bool {
 	return t.initialized && t.approval_id > 0 && t.guard_id > 0 && t.effect_digest.is_valid()
+}
+
+// matches_effect reports whether ApprovalToken's canonical effect digest matches req.
+// Note: this checks digest binding only, not registration, consumption, or expiry; use
+// Guard.is_approval_eligible to check full usability against a Guard instance.
+pub fn (t ApprovalToken) matches_effect(req EffectRequest) bool {
+	if !t.is_valid() {
+		return false
+	}
+	req.validate() or {
+		errors.destroy_error(err)
+		return false
+	}
+	digest := compute_effect_digest(req.principal, req.action, req.kind, req.resource_scope,
+		req.destination, req.input_provenance.data_class, req.estimated_cost,
+		req.required_capability_right, req.params_canonical)
+	return t.effect_digest.equal(digest)
 }
 
 // is_valid reports whether Permit is initialized with a valid effect digest.
@@ -706,6 +731,7 @@ pub fn (g &Guard) check_destination(destination string, data_class ai.DataClass,
 }
 
 // register_approval registers a freshly issued ApprovalToken from an authorized ApprovalIssuer for single-use consumption.
+// Deep-clones token strings into Guard; callers may destroy the originating ApprovalRequest afterward.
 pub fn (mut g Guard) register_approval(token ApprovalToken) ! {
 	if !g.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized guard')
@@ -739,6 +765,46 @@ pub fn (mut g Guard) register_approval(token ApprovalToken) ! {
 		}
 		consumed: false
 	}
+}
+
+// is_approval_eligible reports whether token is registered in g, unconsumed, unexpired,
+// and matches req's principal, action, and canonical effect digest without mutating state.
+pub fn (mut g Guard) is_approval_eligible(token ApprovalToken, req EffectRequest) bool {
+	if !g.is_valid() || !token.is_valid() || token.guard_id != g.guard_id {
+		return false
+	}
+	req.validate() or {
+		errors.destroy_error(err)
+		return false
+	}
+	if req.principal.tenant_id != g.cfg.tenant_id {
+		return false
+	}
+	digest := compute_effect_digest(req.principal, req.action, req.kind, req.resource_scope,
+		req.destination, req.input_provenance.data_class, req.estimated_cost,
+		req.required_capability_right, req.params_canonical)
+	if !token.effect_digest.equal(digest) {
+		return false
+	}
+	g.mtx.lock()
+	defer {
+		g.mtx.unlock()
+	}
+	now_ns := g.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		return false
+	}
+	for idx := 0; idx < g.approvals.len; idx++ {
+		rec := g.approvals[idx]
+		if rec.token.approval_id == token.approval_id {
+			return !rec.consumed && rec.token.tenant_id == g.cfg.tenant_id
+				&& now_ns <= rec.token.expires_at_ns
+				&& rec.token.effect_digest.equal(digest)
+				&& rec.token.subject == req.principal.subject
+				&& rec.token.action == req.action
+		}
+	}
+	return false
 }
 
 // authorize verifies context, tenant binding, capability token via cap_registry, egress, and registered approval, issuing a Permit.
@@ -786,7 +852,7 @@ pub fn (mut g Guard) authorize(ctx &bctx.Context, req EffectRequest, mut cap_reg
 		|| approval != none
 	if needs_approval {
 		if tok := approval {
-			if !tok.is_valid() || tok.guard_id != g.guard_id || tok.tenant_id != g.cfg.tenant_id {
+			if !tok.is_valid() || tok.guard_id != g.guard_id {
 				return errors.new_literal(err_approval_invalid, .conflict, 'approval token invalid for guard or tenant')
 			}
 			mut found_idx := -1
@@ -796,7 +862,7 @@ pub fn (mut g Guard) authorize(ctx &bctx.Context, req EffectRequest, mut cap_reg
 					break
 				}
 			}
-			if found_idx < 0 {
+			if found_idx < 0 || g.approvals[found_idx].token.tenant_id != g.cfg.tenant_id {
 				return errors.new_literal(err_approval_invalid, .conflict, 'approval token not registered')
 			}
 			if g.approvals[found_idx].consumed {
@@ -805,7 +871,8 @@ pub fn (mut g Guard) authorize(ctx &bctx.Context, req EffectRequest, mut cap_reg
 			if now_ns > g.approvals[found_idx].token.expires_at_ns {
 				return errors.new_literal(err_approval_expired, .timeout, 'approval token expired')
 			}
-			if !g.approvals[found_idx].token.effect_digest.equal(digest)
+			if !tok.effect_digest.equal(digest)
+				|| !g.approvals[found_idx].token.effect_digest.equal(digest)
 				|| g.approvals[found_idx].token.subject != req.principal.subject
 				|| g.approvals[found_idx].token.action != req.action {
 				return errors.new_literal(err_approval_invalid, .conflict, 'approval token does not match effect request')

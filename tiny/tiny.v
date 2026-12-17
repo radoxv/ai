@@ -301,6 +301,9 @@ pub fn new_tiny_runtime(profile ModelProfile, region staticmem.MemoryRegion, wei
 	if u64(weights_i8.len) != expected_w || biases_i32.len != output_len {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'weights_i8 or biases_i32 length mismatch')
 	}
+	if !math.is_finite(f64(expected_w) * profile.energy_uj_per_mac) {
+		return errors.new_literal(err_overflow, .invalid_input, 'estimated energy per evaluation overflows f64')
+	}
 
 	mut arena := new_tensor_arena(region, region.alignment())!
 	mut ok := false

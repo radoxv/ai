@@ -942,6 +942,15 @@ pub fn (t &Tokenizer) encode_with_offsets(input_text string) !OffsetMap {
 	}
 }
 
+const max_decoded_bytes = max_int - 64
+
+fn checked_add_decoded_bytes(total int, piece int) !int {
+	if total < 0 || piece < 0 || piece > max_decoded_bytes - total {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded byte length overflow')
+	}
+	return total + piece
+}
+
 // decode_into writes decoded UTF-8 bytes for ids into dst without partial mutation on error.
 pub fn (t &Tokenizer) decode_into(ids []TokenId, mut dst []u8) !int {
 	if !t.initialized {
@@ -950,7 +959,8 @@ pub fn (t &Tokenizer) decode_into(ids []TokenId, mut dst []u8) !int {
 	mut total := 0
 	for id in ids {
 		s, _, is_byte := t.resolve_token_text(id)!
-		total += if is_byte { 1 } else { s.len }
+		piece := if is_byte { 1 } else { s.len }
+		total = checked_add_decoded_bytes(total, piece)!
 	}
 	if dst.len < total {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small')
@@ -993,7 +1003,8 @@ pub fn (t &Tokenizer) decode(ids []TokenId) !string {
 	mut total := 0
 	for id in ids {
 		s, _, is_byte := t.resolve_token_text(id)!
-		total += if is_byte { 1 } else { s.len }
+		piece := if is_byte { 1 } else { s.len }
+		total = checked_add_decoded_bytes(total, piece)!
 	}
 	if total == 0 {
 		return ''
@@ -1051,13 +1062,13 @@ pub fn (d &StreamDecoder) is_valid() bool {
 
 // push_token appends one token's bytes and emits any complete valid UTF-8 prefix into dst.
 pub fn (mut d StreamDecoder) push_token(tok &Tokenizer, id TokenId, mut dst []u8) !int {
-	if !d.initialized || !tok.initialized {
+	if !d.initialized || tok == unsafe { nil } || !tok.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'stream decoder or tokenizer is not initialized')
 	}
 	s, byte_val, is_byte := tok.resolve_token_text(id)!
 	tlen := if is_byte { 1 } else { s.len }
 	old_len := d.pending.len
-	if old_len + tlen > d.max_pending {
+	if tlen > d.max_pending - old_len {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'stream decoder pending buffer limit exceeded')
 	}
 	if is_byte {

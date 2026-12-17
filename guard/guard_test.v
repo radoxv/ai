@@ -710,3 +710,190 @@ fn test_wildcard_bypass_and_http_tls_rejection() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_approval_issuer_enforces_max_approvals() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		100)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+
+	mut issuer := new_approval_issuer(ApprovalIssuerConfig{
+		issuer_id:     'ops-cap'
+		tenant_id:     'tenant-1'
+		max_approvals: 2
+		clock:         clk_ref
+	}, 42)!
+
+	principal := security.Principal{
+		subject:   'agent-1'
+		issuer:    'idp'
+		tenant_id: 'tenant-1'
+	}
+	params := [u8(`{`), `}`]
+	defer {
+		unsafe { params.free() }
+	}
+	areq := ApprovalRequest{
+		principal:                 principal
+		action:                    'write_item'
+		kind:                      .write_data
+		resource_scope:            '/data/item'
+		destination:               'api.example.com'
+		data_class:                .internal
+		estimated_cost:            1
+		required_capability_right: capabilities.right_write
+		params_canonical:          params
+		ttl_ns:                    500
+	}
+
+	t1 := issuer.issue(areq)!
+	t2 := issuer.issue(areq)!
+	assert t1.is_valid()
+	assert t2.is_valid()
+	assert t1.approval_id == 1
+	assert t2.approval_id == 2
+
+	if _ := issuer.issue(areq) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+}
+
+fn test_matches_effect_is_approval_eligible_and_tampered_digest_rejected() ! {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		100)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+
+	mut g := make_test_guard(mc, red_ref)!
+	defer {
+		g.destroy()
+	}
+	mut cap_reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     4
+		max_delegation_depth: 1
+		clock:                clk_ref
+	})!
+	defer {
+		cap_reg.destroy()
+	}
+	cap_tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/data'
+		tenant_id:       'tenant-1'
+		rights:          capabilities.right_read | capabilities.right_write
+		expires_at_unix: 1800000000
+	})!
+
+	mut issuer := new_approval_issuer(ApprovalIssuerConfig{
+		issuer_id:     'ops-match'
+		tenant_id:     'tenant-1'
+		max_approvals: 4
+		clock:         clk_ref
+	}, g.guard_id())!
+
+	principal := security.Principal{
+		subject:   'agent-1'
+		issuer:    'idp'
+		tenant_id: 'tenant-1'
+	}
+	params := [u8(`{`), `"`, `a`, `"`, `:`, `1`, `}`]
+	params_mut := [u8(`{`), `"`, `a`, `"`, `:`, `2`, `}`]
+	defer {
+		unsafe {
+			params.free()
+			params_mut.free()
+		}
+	}
+	prov := ai.ProvenanceTag{
+		origin:     .user_input
+		data_class: .internal
+		source_id:  'u1'
+		tenant_id:  'tenant-1'
+	}
+	eff := EffectRequest{
+		principal:                 principal
+		action:                    'write_item'
+		kind:                      .write_data
+		resource_scope:            '/data/item'
+		destination:               'api.example.com'
+		params_canonical:          params
+		input_provenance:          prov
+		estimated_cost:            1
+		required_capability_right: capabilities.right_write
+	}
+	areq := ApprovalRequest{
+		principal:                 principal
+		action:                    'write_item'
+		kind:                      .write_data
+		resource_scope:            '/data/item'
+		destination:               'api.example.com'
+		data_class:                .internal
+		estimated_cost:            1
+		required_capability_right: capabilities.right_write
+		params_canonical:          params
+		ttl_ns:                    500
+	}
+	tok := issuer.issue(areq)!
+
+	// Direct matches_effect checks (positive + negative mutations).
+	assert tok.matches_effect(eff)
+	assert !(ApprovalToken{}).matches_effect(eff)
+	assert !tok.matches_effect(EffectRequest{})
+	assert !tok.matches_effect(EffectRequest{
+		...eff
+		params_canonical: params_mut
+	})
+	assert !tok.matches_effect(EffectRequest{
+		...eff
+		kind: .tool_invoke
+	})
+	assert !tok.matches_effect(EffectRequest{
+		...eff
+		required_capability_right: capabilities.right_read
+	})
+
+	// Unregistered token is NOT eligible in g.
+	assert !g.is_approval_eligible(tok, eff)
+	g.register_approval(tok)!
+	assert g.is_approval_eligible(tok, eff)
+
+	// Tampered caller-side digest on a registered approval_id MUST fail closed in authorize.
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	tampered := ApprovalToken{
+		...tok
+		effect_digest: ai.digest_str('forged-digest')
+	}
+	assert !g.is_approval_eligible(tampered, eff)
+	if _ := g.authorize(&ctx, eff, mut cap_reg, cap_tok, tampered) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_approval_invalid
+		errors.destroy_error(err)
+	}
+
+	// Genuine token authorizes and becomes ineligible once consumed.
+	_ = g.authorize(&ctx, eff, mut cap_reg, cap_tok, tok)!
+	assert !g.is_approval_eligible(tok, eff)
+
+	// Expired token is ineligible.
+	tok2 := issuer.issue(areq)!
+	g.register_approval(tok2)!
+	assert g.is_approval_eligible(tok2, eff)
+	mc.advance(time.Duration(600))!
+	assert !g.is_approval_eligible(tok2, eff)
+}

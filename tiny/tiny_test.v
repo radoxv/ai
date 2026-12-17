@@ -279,3 +279,32 @@ fn test_quantized_i8_dense_relu_oracle_and_saturation() {
 	rt.destroy()
 	rt.destroy() // idempotent
 }
+
+fn test_energy_estimate_overflow_fails_closed() {
+	ops := [TinyOpKind.dense_i8]
+	defer {
+		unsafe { ops.free() }
+	}
+	base_prof := make_valid_profile(ops, 64)
+	prof := ModelProfile{
+		...base_prof
+		energy_uj_per_mac: 1e308
+	}
+	reg := make_rw_region(256, 8)
+	w := [i8(1), 1, 1, 1]
+	b := [i32(0), 0]
+	defer {
+		unsafe {
+			w.free()
+			b.free()
+		}
+	}
+	if mut rt := new_tiny_runtime(prof, reg, w, b, 2, 2, 0, false) {
+		rt.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+}

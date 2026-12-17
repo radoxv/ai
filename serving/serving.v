@@ -403,6 +403,10 @@ pub fn (mut s ServingScheduler) admit(ctx &bctx.Context, req ServingRequest) !u6
 	}
 
 	if shed_idx >= 0 {
+		if !s.kv.can_acquire_after_releasing(s.queue[shed_idx].lease, req.prefix_key, total_toks) {
+			s.rejected_total++
+			return errors.new_literal(err_kv_failed, .unavailable, 'kvcache acquire failed')
+		}
 		s.kv.release(mut s.queue[shed_idx].lease) or { errors.destroy_error(err) }
 		free_tracked_request(mut s.queue[shed_idx])
 		s.queue.delete(shed_idx)
@@ -544,6 +548,10 @@ pub fn (mut s ServingScheduler) record_prefill_done(request_id u64, now_ns u64, 
 	if now_ns < s.active[idx].req.submitted_at_ns {
 		return errors.new_literal(err_invalid_request, .invalid_input, 'now_ns precedes submitted_at_ns')
 	}
+	next_joules := s.total_joules + energy_joules
+	if !math.is_finite(next_joules) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'cumulative energy_joules overflow')
+	}
 	ttft_ms := f64(now_ns - s.active[idx].req.submitted_at_ns) / 1_000_000.0
 	s.ttft_sketch.observe(ttft_ms) or {
 		errors.destroy_error(err)
@@ -554,7 +562,7 @@ pub fn (mut s ServingScheduler) record_prefill_done(request_id u64, now_ns u64, 
 	s.active[idx].last_token_ns = now_ns
 	s.active[idx].emitted_tokens = 1
 	s.active[idx].slo_met = ttft_ms <= s.policy.slo.target_ttft_ms
-	s.total_joules += energy_joules
+	s.total_joules = next_joules
 	s.total_tokens++
 }
 
@@ -585,6 +593,10 @@ pub fn (mut s ServingScheduler) record_decode_token(request_id u64, now_ns u64, 
 	if now_ns < s.active[idx].last_token_ns {
 		return errors.new_literal(err_invalid_request, .invalid_input, 'now_ns precedes last_token_ns')
 	}
+	next_joules := s.total_joules + energy_joules
+	if !math.is_finite(next_joules) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'cumulative energy_joules overflow')
+	}
 	tpot_ms := f64(now_ns - s.active[idx].last_token_ns) / 1_000_000.0
 	s.tpot_sketch.observe(tpot_ms) or {
 		errors.destroy_error(err)
@@ -595,7 +607,7 @@ pub fn (mut s ServingScheduler) record_decode_token(request_id u64, now_ns u64, 
 	if tpot_ms > s.policy.slo.target_tpot_ms {
 		s.active[idx].slo_met = false
 	}
-	s.total_joules += energy_joules
+	s.total_joules = next_joules
 	s.total_tokens++
 }
 

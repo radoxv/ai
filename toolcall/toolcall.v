@@ -313,6 +313,32 @@ pub fn (r &ToolRegistry) requires_approval(name string) bool {
 	return false
 }
 
+// effect_kind_of returns the declared guard.EffectKind for a registered tool, or none if absent.
+pub fn (r &ToolRegistry) effect_kind_of(name string) ?guard.EffectKind {
+	if !r.is_valid() {
+		return none
+	}
+	for s in r.specs {
+		if s.name == name {
+			return s.effect_kind
+		}
+	}
+	return none
+}
+
+// required_right_of returns the declared capability right mask for a registered tool, or none if absent.
+pub fn (r &ToolRegistry) required_right_of(name string) ?u32 {
+	if !r.is_valid() {
+		return none
+	}
+	for s in r.specs {
+		if s.name == name {
+			return s.required_right
+		}
+	}
+	return none
+}
+
 // register validates spec (rejecting shell tools and duplicates) and stores it atomically.
 pub fn (mut r ToolRegistry) register(spec ToolSpec) ! {
 	if !r.is_valid() {

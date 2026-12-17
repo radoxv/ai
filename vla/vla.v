@@ -133,6 +133,9 @@ pub fn evaluate_offline(ctx &bctx.Context, batch &ObservationBatch, ground_truth
 	provider.validate()!
 	obs_limits.validate()!
 	envelope.validate()!
+	if expected_domain == .unset {
+		return errors.new_literal(embodied.err_invalid_config, .invalid_input, 'expected_domain must not be unset')
+	}
 	if ground_truth.len != batch.len() {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'ground_truth length must match batch length')
 	}

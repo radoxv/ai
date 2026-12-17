@@ -966,16 +966,45 @@ fn logit_table_next_logits_fn(self voidptr, ctx &bctx.Context, step u32, history
 	return g.vocab_size
 }
 
-fn (mut s TokenStream) append_emitted_bytes(src []u8, n int) {
+const max_emitted_buffer_bytes = max_int - 64
+
+fn checked_next_emitted_cap(cur_len int, cur_cap int, add int) !(int, int) {
+	if cur_len < 0 || cur_cap < 0 || add < 0 || add > max_emitted_buffer_bytes - cur_len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'emitted_text buffer length overflow')
+	}
+	needed := cur_len + add
+	if needed <= cur_cap {
+		return needed, cur_cap
+	}
+	mut new_cap := if cur_cap > 0 {
+		if cur_cap > max_emitted_buffer_bytes / 2 {
+			max_emitted_buffer_bytes
+		} else {
+			cur_cap * 2
+		}
+	} else {
+		256
+	}
+	if new_cap > max_emitted_buffer_bytes {
+		new_cap = max_emitted_buffer_bytes
+	}
+	for new_cap < needed {
+		if new_cap > max_emitted_buffer_bytes / 2 {
+			new_cap = needed
+			break
+		}
+		new_cap *= 2
+	}
+	return needed, new_cap
+}
+
+fn (mut s TokenStream) append_emitted_bytes(src []u8, n int) ! {
 	if n <= 0 {
 		return
 	}
-	if s.emitted_text.len + n > s.emitted_text.cap {
-		mut new_cap := if s.emitted_text.cap > 0 { s.emitted_text.cap * 2 } else { 256 }
-		for new_cap < s.emitted_text.len + n {
-			new_cap *= 2
-		}
-		mut nb := []u8{len: s.emitted_text.len + n, cap: new_cap}
+	needed, new_cap := checked_next_emitted_cap(s.emitted_text.len, s.emitted_text.cap, n)!
+	if needed > s.emitted_text.cap {
+		mut nb := []u8{len: needed, cap: new_cap}
 		for i := 0; i < s.emitted_text.len; i++ {
 			nb[i] = s.emitted_text[i]
 		}
@@ -1055,6 +1084,12 @@ fn (mut s TokenStream) next_impl(ctx &bctx.Context, allowed []bool, has_mask boo
 		return errors.new_literal(err_budget_exceeded, .limit_exceeded, 'token budget exhausted')
 	}
 	s.held_leases << lease
+	mut emitted := false
+	defer {
+		if !emitted {
+			s.release_last_lease()
+		}
+	}
 	n_logits := s.generator.next_logits_fn(s.generator.self, ctx, s.step, s.history, mut s.logits_buf) or {
 		code := errors.code_of(err)
 		errors.destroy_error(err)
@@ -1079,14 +1114,12 @@ fn (mut s TokenStream) next_impl(ctx &bctx.Context, allowed []bool, has_mask boo
 	}
 	tok_id := if has_mask {
 		s.sampler.sample_with_mask(s.logits_buf, allowed) or {
-			s.release_last_lease()
 			s.reason = .provider_error
 			s.finished = true
 			return err
 		}
 	} else {
 		s.sampler.sample_next(s.logits_buf) or {
-			s.release_last_lease()
 			s.reason = .provider_error
 			s.finished = true
 			return err
@@ -1104,17 +1137,30 @@ fn (mut s TokenStream) next_impl(ctx &bctx.Context, allowed []bool, has_mask boo
 			return TokenChunk{}, false
 		}
 	}
-	mut max_l := s.logits_buf[0]
-	for i := 1; i < s.logits_buf.len; i++ {
-		if s.logits_buf[i] > max_l {
+	mut max_l := 0.0
+	mut seen_l := false
+	for i := 0; i < s.logits_buf.len; i++ {
+		if has_mask && !allowed[i] {
+			continue
+		}
+		if !seen_l || s.logits_buf[i] > max_l {
 			max_l = s.logits_buf[i]
+			seen_l = true
 		}
 	}
 	mut sum_exp := 0.0
 	for i := 0; i < s.logits_buf.len; i++ {
+		if has_mask && !allowed[i] {
+			continue
+		}
 		sum_exp += math.exp(s.logits_buf[i] - max_l)
 	}
 	lp := (s.logits_buf[int(tok_id)] - max_l) - math.log(sum_exp)
+	if !math.is_finite(lp) {
+		s.reason = .provider_error
+		s.finished = true
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite token logprob')
+	}
 
 	mut tbuf := []u8{len: 256, cap: 256}
 	defer {
@@ -1141,7 +1187,11 @@ fn (mut s TokenStream) next_impl(ctx &bctx.Context, allowed []bool, has_mask boo
 			return errors.new_literal(err_provider_failed, .invalid_input, 'failed to decode generated token')
 		}
 	}
-	s.append_emitted_bytes(tbuf, tlen)
+	s.append_emitted_bytes(tbuf, tlen) or {
+		s.reason = .provider_error
+		s.finished = true
+		return err
+	}
 	for seq in s.opts.stop_sequences {
 		if bytes_contains_str(s.emitted_text, seq) {
 			s.reason = .stop_sequence
@@ -1154,6 +1204,7 @@ fn (mut s TokenStream) next_impl(ctx &bctx.Context, allowed []bool, has_mask boo
 	s.gen_tokens++
 	idx := s.step
 	s.step++
+	emitted = true
 	return TokenChunk{
 		token_id: tok_id
 		text:     tok_str
@@ -1252,7 +1303,7 @@ pub fn (mut s Sampler) destroy() {
 // validate verifies GenerationOptions token/time/buffer ceilings and embedded SamplerConfig.
 pub fn (o GenerationOptions) validate() ! {
 	if o.max_new_tokens == 0 || o.max_prompt_tokens == 0 || o.max_time_ms == 0
-		|| o.stream_buffer_cap <= 0 {
+		|| o.stream_buffer_cap <= 0 || o.stream_buffer_cap > max_emitted_buffer_bytes {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'generation options require positive limits')
 	}
 	if o.max_time_ms > max_u64 / u64(1_000_000) {
@@ -1345,7 +1396,7 @@ pub fn new_token_stream(prompt_ids []tokenizer.TokenId, tok &tokenizer.Tokenizer
 	}
 	generator.validate()!
 	opts.validate()!
-	if prompt_ids.len == 0 || u32(prompt_ids.len) > opts.max_prompt_tokens {
+	if prompt_ids.len == 0 || u64(prompt_ids.len) > u64(opts.max_prompt_tokens) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'prompt_ids length invalid or exceeds max_prompt_tokens')
 	}
 	total_hist := u64(prompt_ids.len) + u64(opts.max_new_tokens)
