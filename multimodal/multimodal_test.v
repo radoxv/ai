@@ -333,3 +333,102 @@ fn test_wide_shallow_frame_resize_no_overflow() ! {
 	assert tv_lb.at(idx0)! == 0.0
 	assert tv_lb.at(idx3)! == 0.0
 }
+
+fn test_normalize_overflow_and_audio_duration_truncation_fail_closed() ! {
+	// 1. Extreme finite std (1e-308) with nonzero pixel produces Inf -> MUST fail closed with err_nan_or_inf.
+	mut pix := [u8(255), 0, 0]
+	defer {
+		unsafe { pix.free() }
+	}
+	mut f := media.new_frame(media.FrameSpec{
+		width:           1
+		height:          1
+		format:          .rgb24
+		color_space:     .linear_srgb
+		stride_bytes:    3
+		time_base:       media.TimeBase{
+			num: 1
+			den: 1000
+		}
+		max_frame_bytes: 3
+	}, 0, 100, pix)!
+	defer {
+		f.destroy()
+	}
+	frames := [&f]
+	defer {
+		unsafe { frames.free() }
+	}
+	ts := [i64(100)]
+	defer {
+		unsafe { ts.free() }
+	}
+	cbytes := [u64(3)]
+	defer {
+		unsafe { cbytes.free() }
+	}
+	limits := MediaLimits{
+		max_compressed_bytes:  1024
+		max_decoded_bytes:     4096
+		max_expansion_ratio:   10
+		max_width:             16
+		max_height:            16
+		max_batch_items:       4
+		max_audio_duration_ms: 1
+	}
+	tr_ovf := TransformSpec{
+		version:            1
+		target_width:       1
+		target_height:      1
+		resize_mode:        .nearest
+		normalize:          NormalizeParams{
+			mean:  [0.0, 0.0, 0.0]!
+			std:   [1e-308, 1.0, 1.0]!
+			scale: 1.0
+		}
+		target_sample_rate: 48000
+		max_audio_frames:   48000
+	}
+	if mut bad_batch := prepare_image_batch(frames, ts, cbytes, tr_ovf, limits, make_untrusted_prov()) {
+		bad_batch.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	// 2. Audio duration 95 frames @ 48000 Hz = 1.979 ms > max_audio_duration_ms (1 ms)
+	//    MUST NOT pass via integer truncation (95 * 1000 / 48000 == 1).
+	spec := media.AudioSpec{
+		sample_rate: 48000
+		channels:    1
+		format:      .pcm_f32
+		max_samples: 1024
+	}
+	mut samples := []f32{len: 95, cap: 95, init: f32(0.1)}
+	defer {
+		unsafe { samples.free() }
+	}
+	if mut bad_audio := prepare_audio_window(spec, samples, 0, u64(samples.len * 4), limits,
+		make_untrusted_prov()) {
+		bad_audio.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Exact boundary: 48 frames @ 48000 Hz = exactly 1.000 ms <= max_audio_duration_ms (1 ms) succeeds.
+	mut exact_samples := []f32{len: 48, cap: 48, init: f32(0.1)}
+	defer {
+		unsafe { exact_samples.free() }
+	}
+	mut ok_audio := prepare_audio_window(spec, exact_samples, 0, u64(exact_samples.len * 4),
+		limits, make_untrusted_prov())!
+	defer {
+		ok_audio.destroy()
+	}
+	assert ok_audio.sample_count() == 48
+}

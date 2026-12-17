@@ -425,6 +425,9 @@ pub fn prepare_image_batch(frames []&media.Frame, timestamps_ns []i64, compresse
 					px := sample_pixel(data, src_w, src_h, stride, bpp, dst_w, dst_h,
 						dx, dy, c, transform.resize_mode)
 					val := (px * scale - mean_c) / std_c
+					if !is_finite_f64(val) {
+						return errors.new_literal(err_nan_or_inf, .invalid_input, 'normalized pixel value overflowed to non-finite')
+					}
 					mv.set(row_idx + dx, val)!
 				}
 			}
@@ -473,11 +476,33 @@ pub fn prepare_audio_window(spec media.AudioSpec, samples []f32, pts_ns i64, com
 		}
 	}
 	frame_count := u64(samples.len / int(spec.channels))
-	duration_ms := (frame_count * 1000) / u64(spec.sample_rate)
-	duration_ns := i64((frame_count * 1_000_000_000) / u64(spec.sample_rate))
-	if duration_ms > limits.max_audio_duration_ms {
+	sr := u64(spec.sample_rate)
+	// Exact duration bound without integer truncation: frame_count * 1000 <= max_audio_duration_ms * sr.
+	max_frames_quot := memory.checked_mul_u64(limits.max_audio_duration_ms / 1000, sr) or {
+		errors.destroy_error(err)
+		max_u64
+	}
+	max_frames_rem := ((limits.max_audio_duration_ms % 1000) * sr) / 1000
+	max_frames_allowed := memory.checked_add_u64(max_frames_quot, max_frames_rem) or {
+		errors.destroy_error(err)
+		max_u64
+	}
+	if frame_count > max_frames_allowed {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'audio duration exceeds max_audio_duration_ms')
 	}
+	ns_quot := memory.checked_mul_u64(frame_count / sr, u64(1_000_000_000)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'audio duration_ns overflow')
+	}
+	ns_rem := ((frame_count % sr) * u64(1_000_000_000)) / sr
+	duration_ns_u64 := memory.checked_add_u64(ns_quot, ns_rem) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'audio duration_ns overflow')
+	}
+	if duration_ns_u64 > u64(max_i64) {
+		return errors.new_literal(err_overflow, .invalid_input, 'audio duration_ns exceeds i64')
+	}
+	duration_ns := i64(duration_ns_u64)
 	check_decompression_bomb(compressed_bytes, u64(samples.len) * 4, limits)!
 
 	mut owned := []f32{len: samples.len, cap: samples.len}

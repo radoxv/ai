@@ -378,7 +378,8 @@ pub fn (r &RetrievalResult) evaluate_against(relevant_doc_ids []u32, k int) !Ret
 			}
 		}
 	}
-	mut seen_docs := []u32{cap: k}
+	seen_cap := if k < r.citations.len { k } else { r.citations.len }
+	mut seen_docs := []u32{cap: seen_cap}
 	defer {
 		unsafe {
 			if seen_docs.cap > 0 {
@@ -567,7 +568,10 @@ pub fn (mut r Retriever) add_chunk(ctx &bctx.Context, spec ChunkSpec) ! {
 	}
 	r.vec_index.commit_prepared(mut pvec) or {
 		pvec.destroy()
-		_ = r.ft_index.remove(slot_id) or { fulltext.RemoveResult{} }
+		_ = r.ft_index.remove(slot_id) or {
+			errors.destroy_error(err)
+			fulltext.RemoveResult{}
+		}
 		return err
 	}
 	r.append_stored_chunk(StoredChunk{
@@ -652,12 +656,16 @@ fn (r &Retriever) search_internal(ctx &bctx.Context, query string, k int, allow_
 			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite query embedding element')
 		}
 	}
-	fetch_k := if has_reranker && k * 2 <= r.cfg.max_top_k {
-		k * 2
-	} else if has_reranker {
-		r.cfg.max_top_k
+	eff_k := if k < r.chunks.len { k } else { r.chunks.len }
+	fetch_k := if has_reranker {
+		max_allowed := if r.cfg.max_top_k < r.chunks.len { r.cfg.max_top_k } else { r.chunks.len }
+		if eff_k <= max_allowed / 2 {
+			eff_k * 2
+		} else {
+			max_allowed
+		}
 	} else {
-		k
+		eff_k
 	}
 	mut ft_res := r.ft_index.search_text_filtered(ctx, query, .any_term, slot_allow, fulltext.SearchOptions{
 		top_k:     fetch_k
@@ -711,6 +719,10 @@ fn (r &Retriever) search_internal(ctx &bctx.Context, query string, k int, allow_
 	}
 	mut rerank_cost := u64(0)
 	if has_reranker {
+		if reranker.cost_per_item > 0 && u64(cands.len) > max_u64 / reranker.cost_per_item {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'rerank cost overflow')
+		}
+		rerank_cost = u64(cands.len) * reranker.cost_per_item
 		mut texts := []string{len: cands.len, cap: cands.len}
 		mut scores := []f64{len: cands.len, cap: cands.len}
 		defer {
@@ -745,7 +757,6 @@ fn (r &Retriever) search_internal(ctx &bctx.Context, query string, k int, allow_
 				}
 			}
 		}
-		rerank_cost = u64(cands.len) * reranker.cost_per_item
 	}
 	out_n := if k < cands.len { k } else { cands.len }
 	mut citations := []Citation{len: out_n, cap: out_n}

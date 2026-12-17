@@ -270,22 +270,26 @@ enum JsonExpect {
 
 struct JsonScanState {
 mut:
-	started       bool
-	closed        bool
-	depth         int
-	in_str        bool
-	escaped       bool
-	str_is_key    bool
-	in_num        bool
-	num_need_dig  bool
-	num_has_dig   bool
-	num_seen_dot  bool
-	num_seen_exp  bool
-	num_seen_sign bool
-	lit_kind      int
-	lit_idx       int
-	expect        JsonExpect
-	stack         []u8
+	started          bool
+	closed           bool
+	depth            int
+	in_str           bool
+	escaped          bool
+	unicode_hex_rem  int
+	unicode_val      u16
+	surrogate_expect int // 0=none, 1=expect '\', 2=expect 'u', 3=expect low surrogate 4 hex
+	str_is_key       bool
+	in_num           bool
+	num_leading_zero bool
+	num_need_dig     bool
+	num_has_dig      bool
+	num_seen_dot     bool
+	num_seen_exp     bool
+	num_seen_sign    bool
+	lit_kind         int
+	lit_idx          int
+	expect           JsonExpect
+	stack            []u8
 }
 
 fn (mut st JsonScanState) destroy() {
@@ -316,9 +320,66 @@ fn scan_json_object_step(b u8, max_depth int, mut st JsonScanState) bool {
 		return is_json_ws(b)
 	}
 	if st.in_str {
+		if st.unicode_hex_rem > 0 {
+			mut nib := u16(0)
+			if b >= `0` && b <= `9` {
+				nib = u16(b - `0`)
+			} else if b >= `a` && b <= `f` {
+				nib = u16(b - `a` + 10)
+			} else if b >= `A` && b <= `F` {
+				nib = u16(b - `A` + 10)
+			} else {
+				return false
+			}
+			st.unicode_val = (st.unicode_val << 4) | nib
+			st.unicode_hex_rem--
+			shift := u32(st.unicode_hex_rem * 4)
+			min_cu := u32(st.unicode_val) << shift
+			max_cu := min_cu | ((u32(1) << shift) - u32(1))
+			if st.surrogate_expect == 3 {
+				// Reachable interval must intersect low-surrogate range 0xDC00..0xDFFF.
+				if max_cu < u32(0xdc00) || min_cu > u32(0xdfff) {
+					return false
+				}
+				if st.unicode_hex_rem == 0 {
+					st.surrogate_expect = 0
+				}
+			} else {
+				// Reject immediately once every completion lies in unpaired low-surrogate range.
+				if min_cu >= u32(0xdc00) && max_cu <= u32(0xdfff) {
+					return false
+				}
+				if st.unicode_hex_rem == 0 && st.unicode_val >= 0xd800 && st.unicode_val <= 0xdbff {
+					st.surrogate_expect = 1
+				}
+			}
+			return true
+		}
+		if st.surrogate_expect == 1 {
+			if b != `\\` {
+				return false
+			}
+			st.surrogate_expect = 2
+			return true
+		}
+		if st.surrogate_expect == 2 {
+			if b != `u` {
+				return false
+			}
+			st.surrogate_expect = 3
+			st.unicode_hex_rem = 4
+			st.unicode_val = 0
+			return true
+		}
 		if st.escaped {
 			st.escaped = false
-			return b >= 0x20
+			if b == `u` {
+				st.unicode_hex_rem = 4
+				st.unicode_val = 0
+				return true
+			}
+			return b == `"` || b == `\\` || b == `/` || b == `b` || b == `f` || b == `n`
+				|| b == `r` || b == `t`
 		}
 		if b == `\\` {
 			st.escaped = true
@@ -350,6 +411,12 @@ fn scan_json_object_step(b u8, max_depth int, mut st JsonScanState) bool {
 	}
 	if st.in_num {
 		if b >= `0` && b <= `9` {
+			if st.num_leading_zero && !st.num_seen_dot && !st.num_seen_exp {
+				return false
+			}
+			if !st.num_has_dig && b == `0` {
+				st.num_leading_zero = true
+			}
 			st.num_need_dig = false
 			st.num_has_dig = true
 			return true
@@ -453,6 +520,7 @@ fn scan_json_object_step(b u8, max_depth int, mut st JsonScanState) bool {
 			}
 			if b == `-` || (b >= `0` && b <= `9`) {
 				st.in_num = true
+				st.num_leading_zero = (b == `0`)
 				st.num_need_dig = (b == `-`)
 				st.num_has_dig = (b != `-`)
 				st.num_seen_dot = false

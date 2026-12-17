@@ -5,6 +5,15 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+- **Hardening & fail-closed bug fixes across modules (zero `.drift/` contract drift, 0 ASan/LSan/UBSan/TSan issues under `-gc none`):**
+  - **`ai.agents` / `ai.toolcall` / `ai.guard`:** Fail closed when replaying `.failed` `.request_tool` steps instead of treating them as succeeded; bind `approval_required` pauses to the registered tool's declared `effect_kind` and `required_right` via `ToolRegistry.effect_kind_of` / `required_right_of`; select eligible unconsumed, unexpired approvals via `Guard.is_approval_eligible` (supporting repeated identical-effect steps on resume and avoiding borrowed-string use-after-free when `AgentOutcome.destroy()` runs after `Guard.register_approval`); verify caller-supplied approval digest alongside Guard-owned records in `Guard.authorize`; add `ApprovalToken.matches_effect`; enforce `ApprovalIssuerConfig.max_approvals` in `ApprovalIssuer.issue`.
+  - **`ai.generate`:** Compute `TokenStream.next_masked` `logprob` over allowed tokens only (preventing `-Inf` from extreme masked-out logits), reject non-finite logprobs fail-closed, release unconsumed budget leases on every non-emitting exit (provider/sampler/decode/overflow errors as well as EOS, `stop_token_ids`, and `stop_sequences`), and make `emitted_text` buffer growth fail closed on overflow.
+  - **`ai.serving` / `ai.kvcache`:** Add read-only `KvCache.can_acquire_after_releasing` preflight so `.shed_lowest_priority` admission is strictly atomic when `KvCache.acquire` cannot succeed (zero queue, `canceled_total`, lease, or KV-cache stat mutation), and fail closed with `err_nan_or_inf` on cumulative `total_joules` overflow.
+  - **`ai.structured`:** Enforce RFC 8259 leading-zero number, string escape, and UTF-16 surrogate-pair rules in incremental `ConstrainedDecoder` prefix scanning (`allowed_next_mask_into` and `advance`).
+  - **`ai.retrieval`:** Fix signed-integer overflow in `k * 2` rerank fetch sizing, guard `rerank_cost` against `u64` wraparound before invoking `rerank_fn`, bound `evaluate_against` deduplication capacity to `min(k, citations.len)`, and destroy rollback errors under `-gc none`.
+  - **`ai.runs`:** Enforce `max_steps`, `max_payload_bytes`, safe identifiers, tenant isolation, and uncertain-step kind/digest/accounting/provenance consistency (preserving optional uninitialized digest round-trips) during journal replay, and destroy error values on budget-rollback paths.
+  - **`ai.multimodal` / `ai.tiny` / `ai.world` / `ai.vla` / `ai.tokenizer`:** Reject non-finite normalized image pixels and fractional audio-duration limit bypasses in `ai.multimodal`; fail closed on non-finite `estimated_energy_uj` in `ai.tiny` and cumulative rollout metric overflow in `ai.world`; validate `expected_domain != .unset` before invoking VLA providers in `ai.vla`; guard `StreamDecoder.push_token` against nil `*Tokenizer` dereference and apply a safe decoded-byte allocation ceiling in `ai.tokenizer`.
+
 ## 0.3.0
 
 - **`ai.kvcache` (opt-in block-level radix prefix KV-cache):**

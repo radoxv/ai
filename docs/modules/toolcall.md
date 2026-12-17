@@ -17,7 +17,7 @@ ambient authority or generic shell string execution.
 - `ToolSpec` (`validate() !` — binds typed `args_schema`, `result_schema`, `effect_kind`, `required_right`, `requires_approval`, byte limits, and handler)
 - `ToolRequest` (`validate() !` — carries untrusted JSON arguments, principal, destination, provenance, and estimated cost)
 - `ToolReceipt` (`is_valid`, `result_view`, `destroy`)
-- `ToolRegistryConfig` (`validate() !`), `ToolRegistry` (`new_registry`, `register`, `contains`, `len`, `call(mut ctx bctx.Context, req ToolRequest, mut g guard.Guard, mut cap_reg capabilities.CapabilityRegistry, cap_tok capabilities.CapabilityToken, approval ?guard.ApprovalToken) !ToolReceipt`, `destroy`)
+- `ToolRegistryConfig` (`validate() !`), `ToolRegistry` (`new_registry`, `register`, `contains`, `requires_approval`, `effect_kind_of`, `required_right_of`, `len`, `call(mut ctx bctx.Context, req ToolRequest, mut g guard.Guard, mut cap_reg capabilities.CapabilityRegistry, cap_tok capabilities.CapabilityToken, approval ?guard.ApprovalToken) !ToolReceipt`, `destroy`)
 
 ## Invariants & Ownership
 

@@ -346,3 +346,155 @@ fn test_reject_when_full_non_wedging_byte_cap_and_max_tenants() {
 		assert false
 	}
 }
+
+fn test_can_acquire_after_releasing_parity_across_policies_pins_tenants_and_prefixes() {
+	spec := KvBlockSpec{
+		block_tokens: 16
+		num_layers:   2
+		num_kv_heads: 2
+		head_dim:     8
+		dtype:        .i16
+	}
+	bbytes := spec.bytes_per_block() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	// 1. Shared prefix block pinned by active lease + victim: releasing victim keeps block pinned.
+	//    2-block cache (.lru): lease1 and victim both share 1 prefix block (pin_count=2),
+	//    and lease1 holds 1 extra private block (total 2 blocks used).
+	//    Releasing victim frees 0 blocks, so an unrelated 1-block request CANNOT fit!
+	mut c_shared := new_kv_cache(KvCacheConfig{
+		block_spec:      spec
+		max_blocks:      2
+		max_total_bytes: 2 * bbytes
+		eviction:        .lru
+		max_tenants:     4
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		c_shared.destroy()
+	}
+	shared_pfx := make_prefix_key('t1', 'm1', 'tok1', 'shared-p', 16)
+	mut l_keep := c_shared.acquire(shared_pfx, 32) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut l_victim := c_shared.acquire(shared_pfx, 16) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert l_victim.prefix_hit_blocks() == 1
+	st_before := c_shared.stats()
+	other_key := make_prefix_key('t2', 'm1', 'tok1', 'other-p', 0)
+	assert !c_shared.can_acquire_after_releasing(l_victim, other_key, 16)
+	// Same shared prefix CAN fit (reuses the already-pinned prefix block, extra_needed == 0).
+	assert c_shared.can_acquire_after_releasing(l_victim, shared_pfx, 16)
+	// Preflight must not mutate stats or lease liveness.
+	st_after := c_shared.stats()
+	assert st_after == st_before
+	assert c_shared.is_lease_live(l_keep)
+	assert c_shared.is_lease_live(l_victim)
+	// Verify real outcome matches preflight: after releasing l_victim, other_key fails and shared_pfx succeeds.
+	c_shared.release(mut l_victim) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	if _ := c_shared.acquire(other_key, 16) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_cache_full
+		errors.destroy_error(err)
+	}
+	mut l_reuse := c_shared.acquire(shared_pfx, 16) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	c_shared.release(mut l_reuse) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	c_shared.release(mut l_keep) or {
+		errors.destroy_error(err)
+		assert false
+	}
+
+	// 2. Tenant ceiling with retained prefix (.lru) vs freed block (.reject_when_full):
+	//    max_tenants = 1, max_blocks = 2.
+	//    Under .lru: victim with prefix_tokens=16 leaves a cached prefix block for t1 on release,
+	//    so t1 remains an active tenant and t2 MUST be rejected!
+	mut c_ten_lru := new_kv_cache(KvCacheConfig{
+		block_spec:      spec
+		max_blocks:      2
+		max_total_bytes: 2 * bbytes
+		eviction:        .lru
+		max_tenants:     1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		c_ten_lru.destroy()
+	}
+	mut lt_lru := c_ten_lru.acquire(make_prefix_key('t1', 'm1', 'tok1', 'p1', 16), 16) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	t2_key := make_prefix_key('t2', 'm1', 'tok1', 'p2', 0)
+	assert !c_ten_lru.can_acquire_after_releasing(lt_lru, t2_key, 16)
+	c_ten_lru.release(mut lt_lru) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	if _ := c_ten_lru.acquire(t2_key, 16) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	//    Under .reject_when_full: releasing victim frees its prefix block immediately,
+	//    so t1 is no longer active and t2 CAN acquire all 2 blocks!
+	mut c_ten_rej := new_kv_cache(KvCacheConfig{
+		block_spec:      spec
+		max_blocks:      2
+		max_total_bytes: 2 * bbytes
+		eviction:        .reject_when_full
+		max_tenants:     1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		c_ten_rej.destroy()
+	}
+	mut lt_rej := c_ten_rej.acquire(make_prefix_key('t1', 'm1', 'tok1', 'p1', 16), 16) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert c_ten_rej.can_acquire_after_releasing(lt_rej, t2_key, 32)
+	c_ten_rej.release(mut lt_rej) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	mut lt_t2 := c_ten_rej.acquire(t2_key, 32) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	c_ten_rej.release(mut lt_t2) or {
+		errors.destroy_error(err)
+		assert false
+	}
+}

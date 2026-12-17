@@ -466,8 +466,14 @@ pub fn evaluate_scenario(ctx &bctx.Context, spec WorldModelSpec, scenario &Scena
 		if l2 <= ps.uncertainty_radius {
 			covered++
 		}
-		sum_rmse += rmse
-		sum_uncertainty += ps.uncertainty_radius
+		next_sum_rmse := sum_rmse + rmse
+		next_sum_unc := sum_uncertainty + ps.uncertainty_radius
+		if !math.is_finite(next_sum_rmse) || !math.is_finite(next_sum_unc) {
+			ps.destroy()
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'cumulative rollout metric overflowed to non-finite')
+		}
+		sum_rmse = next_sum_rmse
+		sum_uncertainty = next_sum_unc
 		for j := 0; j < spec.state_dim; j++ {
 			cur_state[j] = ps.mean_state[j]
 		}

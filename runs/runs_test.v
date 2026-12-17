@@ -5,6 +5,7 @@ import base.context as bctx
 import base.errors
 import base.resources
 import codec
+import inspect
 import observe
 import os
 import state
@@ -354,4 +355,315 @@ fn test_rejected_record_step_leaves_clean_resume() ! {
 	assert resumed.effects_used() == 1
 	assert resumed.lookup_recorded('step-ok') != none
 	assert resumed.lookup_recorded('step-too-big') == none
+}
+
+fn test_replay_enforces_step_payload_limits_and_tenant_isolation() ! {
+	td := os.temp_dir()
+	defer {
+		unsafe { td.free() }
+	}
+	jpath := if td.ends_with('/') {
+		'${td}ai_runs_test_replay_guards_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_runs_test_replay_guards_${os.getpid()}.jrnl'
+	}
+	jpath_tenant := if td.ends_with('/') {
+		'${td}ai_runs_test_replay_tenant_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_runs_test_replay_tenant_${os.getpid()}.jrnl'
+	}
+	defer {
+		for p in [jpath, jpath_tenant] {
+			os.rm(p) or {
+				msg := err.msg()
+				unsafe {
+					err.free()
+					msg.free()
+				}
+			}
+		}
+		unsafe {
+			jpath.free()
+			jpath_tenant.free()
+		}
+	}
+	if os.exists(jpath) {
+		os.rm(jpath) or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+	}
+	if os.exists(jpath_tenant) {
+		os.rm(jpath_tenant) or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+	}
+
+	ctx := bctx.background()
+	rid := RunId{
+		tenant_id: 'tenant-a'
+		id:        'run-limits'
+	}
+	prov := ai.ProvenanceTag{
+		origin:     .tool_output
+		data_class: .internal
+		source_id:  'tool-1'
+		tenant_id:  'tenant-a'
+	}
+	req_dig := ai.digest_str('req-lim')
+
+	cfg_wide := make_run_cfg(jpath, 100, 10)!
+	mut sess := open_run(&ctx, rid, cfg_wide)!
+	p1 := '0123456789'.bytes()
+	defer {
+		unsafe { p1.free() }
+	}
+	_ = sess.record_step(&ctx, StepInput{
+		idempotency_key: 'step-1'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         p1
+		provenance:      prov
+		tokens_used:     5
+		effects_used:    1
+	})!
+	_ = sess.record_step(&ctx, StepInput{
+		idempotency_key: 'step-2'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         p1
+		provenance:      prov
+		tokens_used:     5
+		effects_used:    1
+	})!
+	sess.close() or {}
+	sess.destroy()
+
+	// 1. Resume with max_steps == 1 on a 2-step journal MUST fail closed with err_limit_exceeded.
+	cfg_small_steps := RunStoreConfig{
+		...cfg_wide
+		max_steps: 1
+	}
+	if mut s_bad := resume_run(&ctx, rid, cfg_small_steps) {
+		s_bad.close() or {}
+		s_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 2. Resume with max_payload_bytes == 4 on a 10-byte step payload MUST fail closed with err_limit_exceeded.
+	cfg_small_payload := RunStoreConfig{
+		...cfg_wide
+		max_payload_bytes: 4
+	}
+	if mut s_bad2 := resume_run(&ctx, rid, cfg_small_payload) {
+		s_bad2.close() or {}
+		s_bad2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// 3. Tampered step record with cross-tenant provenance inside tenant-a journal MUST fail closed.
+	cfg_ten := make_run_cfg(jpath_tenant, 100, 10)!
+	mut jrn := journal.open_file(jpath_tenant, cfg_ten.journal_cfg)!
+	hdr := encode_run_header(rid)
+	_ = jrn.append(hdr)!
+	free_bytes(hdr)
+	bad_step := StoredStep{
+		step_seq:        2
+		idempotency_key: 'step-cross'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         p1
+		error_code:      0
+		provenance:      ai.ProvenanceTag{
+			origin:     .tool_output
+			data_class: .internal
+			source_id:  'tool-evil'
+			tenant_id:  'tenant-evil'
+		}
+		tokens_used:     1
+		effects_used:    1
+		recorded_at_ns:  1
+	}
+	bad_rec := encode_step_record(bad_step)
+	_ = jrn.append(bad_rec)!
+	free_bytes(bad_rec)
+	jrn.close() or {}
+	jrn.destroy()
+
+	if mut s_bad3 := resume_run(&ctx, rid, cfg_ten) {
+		s_bad3.close() or {}
+		s_bad3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_tenant_mismatch
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+
+	// 4. Round-trip reserve_step + finalize_step with absent (uninitialized) request_digest MUST resume cleanly.
+	jpath_nodig := if td.ends_with('/') {
+		'${td}ai_runs_test_nodig_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_runs_test_nodig_${os.getpid()}.jrnl'
+	}
+	jpath_tamper := if td.ends_with('/') {
+		'${td}ai_runs_test_tamper_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_runs_test_tamper_${os.getpid()}.jrnl'
+	}
+	jpath_badid := if td.ends_with('/') {
+		'${td}ai_runs_test_badid_${os.getpid()}.jrnl'
+	} else {
+		'${td}/ai_runs_test_badid_${os.getpid()}.jrnl'
+	}
+	defer {
+		for p in [jpath_nodig, jpath_tamper, jpath_badid] {
+			os.rm(p) or {
+				msg := err.msg()
+				unsafe {
+					err.free()
+					msg.free()
+				}
+			}
+		}
+		unsafe {
+			jpath_nodig.free()
+			jpath_tamper.free()
+			jpath_badid.free()
+		}
+	}
+	for p in [jpath_nodig, jpath_tamper, jpath_badid] {
+		if os.exists(p) {
+			os.rm(p) or {
+				msg := err.msg()
+				unsafe {
+					err.free()
+					msg.free()
+				}
+			}
+		}
+	}
+
+	cfg_nodig := make_run_cfg(jpath_nodig, 100, 10)!
+	mut sess_nd := open_run(&ctx, rid, cfg_nodig)!
+	_ = sess_nd.reserve_step(&ctx, 'step-nodig', .tool_call, inspect.Digest{}, prov, 7, 1)!
+	sess_nd.finalize_step(&ctx, 'step-nodig', .succeeded, p1, 0)!
+	sess_nd.close() or {}
+	sess_nd.destroy()
+
+	mut res_nd := resume_run(&ctx, rid, cfg_nodig)!
+	defer {
+		res_nd.close() or {}
+		res_nd.destroy()
+	}
+	nd_rec := res_nd.lookup_recorded('step-nodig') or {
+		assert false
+		return
+	}
+	assert nd_rec.status == .succeeded
+	assert res_nd.tokens_used() == 7
+
+	// 5. Tampered reconciliation with conflicting tokens_used/digest MUST fail with err_corrupt_journal.
+	cfg_tamper := make_run_cfg(jpath_tamper, 100, 10)!
+	mut jrn_t := journal.open_file(jpath_tamper, cfg_tamper.journal_cfg)!
+	hdr_t := encode_run_header(rid)
+	_ = jrn_t.append(hdr_t)!
+	free_bytes(hdr_t)
+	res_step := StoredStep{
+		step_seq:        2
+		idempotency_key: 'step-u'
+		kind:            .tool_call
+		status:          .uncertain
+		request_digest:  req_dig
+		payload:         []u8{}
+		error_code:      0
+		provenance:      prov
+		tokens_used:     5
+		effects_used:    1
+		recorded_at_ns:  1
+	}
+	res_rec := encode_step_record(res_step)
+	_ = jrn_t.append(res_rec)!
+	free_bytes(res_rec)
+	bad_fin := StoredStep{
+		step_seq:        3
+		idempotency_key: 'step-u'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         p1
+		error_code:      0
+		provenance:      prov
+		tokens_used:     50
+		effects_used:    1
+		recorded_at_ns:  2
+	}
+	bad_fin_rec := encode_step_record(bad_fin)
+	_ = jrn_t.append(bad_fin_rec)!
+	free_bytes(bad_fin_rec)
+	jrn_t.close() or {}
+	jrn_t.destroy()
+
+	if mut s_bad4 := resume_run(&ctx, rid, cfg_tamper) {
+		s_bad4.close() or {}
+		s_bad4.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_journal
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+
+	// 6. Unsafe identifier in replayed step record MUST fail with err_corrupt_journal.
+	cfg_badid := make_run_cfg(jpath_badid, 100, 10)!
+	mut jrn_b := journal.open_file(jpath_badid, cfg_badid.journal_cfg)!
+	hdr_b := encode_run_header(rid)
+	_ = jrn_b.append(hdr_b)!
+	free_bytes(hdr_b)
+	bad_id_step := StoredStep{
+		step_seq:        2
+		idempotency_key: 'bad key\n'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         p1
+		error_code:      0
+		provenance:      prov
+		tokens_used:     1
+		effects_used:    1
+		recorded_at_ns:  1
+	}
+	bad_id_rec := encode_step_record(bad_id_step)
+	_ = jrn_b.append(bad_id_rec)!
+	free_bytes(bad_id_rec)
+	jrn_b.close() or {}
+	jrn_b.destroy()
+
+	if mut s_bad5 := resume_run(&ctx, rid, cfg_badid) {
+		s_bad5.close() or {}
+		s_bad5.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_journal
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
 }

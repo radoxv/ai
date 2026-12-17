@@ -215,7 +215,7 @@ fn free_run_id(r runs.RunId) {
 	free_str_owned(r.id)
 }
 
-fn clone_approval_request(p security.Principal, action string, resource_scope string, destination string, data_class ai.DataClass, estimated_cost u64, right u32, params []u8) guard.ApprovalRequest {
+fn clone_approval_request(p security.Principal, action string, kind guard.EffectKind, resource_scope string, destination string, data_class ai.DataClass, estimated_cost u64, right u32, params []u8) guard.ApprovalRequest {
 	return guard.ApprovalRequest{
 		principal:                 security.Principal{
 			subject:   clone_str_owned(p.subject)
@@ -223,7 +223,7 @@ fn clone_approval_request(p security.Principal, action string, resource_scope st
 			tenant_id: clone_str_owned(p.tenant_id)
 		}
 		action:                    clone_str_owned(action)
-		kind:                      .tool_invoke
+		kind:                      kind
 		resource_scope:            clone_str_owned(resource_scope)
 		destination:               clone_str_owned(destination)
 		data_class:                data_class
@@ -378,20 +378,18 @@ fn replayed_sandbox_failure_error(code int) IError {
 	}
 }
 
-fn capability_covers_scope(mut cap_reg capabilities.CapabilityRegistry, tok capabilities.CapabilityToken, scope string) u32 {
-	rights := [capabilities.right_read, capabilities.right_write, capabilities.right_exec,
-		capabilities.right_network_egress]
-	defer {
-		unsafe { (&array(&rights)).free() }
-	}
-	for r in rights {
-		if _ := cap_reg.check(tok, r, scope) {
-			return r
-		} else {
-			errors.destroy_error(err)
+fn replayed_tool_failure_error(code int) IError {
+	return match code {
+		toolcall.err_canceled, err_canceled {
+			errors.new_literal(err_canceled, .canceled, 'replayed tool step was canceled')
+		}
+		toolcall.err_deadline_exceeded, err_deadline_exceeded {
+			errors.new_literal(err_deadline_exceeded, .timeout, 'replayed tool step timed out')
+		}
+		else {
+			errors.new_literal(err_planner_failed, .conflict, 'replayed tool step failed')
 		}
 	}
-	return 0
 }
 
 // allows_direct_model_tool_execution reports false: every tool call crosses ai.toolcall and ai.guard.
@@ -642,6 +640,13 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 	mut tool_calls_executed := 0
 	mut replayed_steps := 0
 	mut taint := req.prompt.provenance
+	mut used_approvals := []bool{len: req.approvals.len, cap: req.approvals.len}
+	unsafe { used_approvals.flags.set(.noslices) }
+	defer {
+		if used_approvals.cap > 0 {
+			unsafe { used_approvals.free() }
+		}
+	}
 
 	for step := 0; step < a.cfg.max_steps; step++ {
 		ai.check_ctx(&ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
@@ -784,6 +789,10 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 						prop.destroy()
 						return errors.new_literal(err_invalid_proposal, .invalid_input, 'replayed tool step kind or request digest mismatch')
 					}
+					if rec.status != .succeeded && rec.status != .replayed {
+						prop.destroy()
+						return replayed_tool_failure_error(rec.error_code)
+					}
 					taint = ai.combine_provenance(taint, rec.provenance) or {
 						prop.destroy()
 						errors.destroy_error(err)
@@ -801,34 +810,66 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 					continue
 				}
 				mut matching_approval := ?guard.ApprovalToken(none)
-				for ap in req.approvals {
-					if ap.is_valid() && ap.action == prop.tool_name
-						&& ap.subject == req.principal.subject
-						&& ap.tenant_id == req.principal.tenant_id {
-						matching_approval = ap
-						break
+				mut matching_approval_idx := -1
+				spec_kind := reg.effect_kind_of(prop.tool_name)
+				spec_right := reg.required_right_of(prop.tool_name)
+				if sk := spec_kind {
+					if sr := spec_right {
+						eff_probe := guard.EffectRequest{
+							principal:                 req.principal
+							action:                    prop.tool_name
+							kind:                      sk
+							resource_scope:            prop.resource_scope
+							destination:               prop.destination
+							params_canonical:          prop.raw_args
+							input_provenance:          taint
+							estimated_cost:            prop.usage.total_tokens
+							required_capability_right: sr
+						}
+						for ap_idx := 0; ap_idx < req.approvals.len; ap_idx++ {
+							if used_approvals[ap_idx] {
+								continue
+							}
+							ap := req.approvals[ap_idx]
+							if g.is_approval_eligible(ap, eff_probe) {
+								matching_approval = ap
+								matching_approval_idx = ap_idx
+								break
+							}
+						}
 					}
 				}
 				if matching_approval == none && reg.requires_approval(prop.tool_name) {
-					right := capability_covers_scope(mut cap_reg, req.capability, prop.resource_scope)
-					if right != 0 {
-						pending := clone_approval_request(req.principal, prop.tool_name,
-							prop.resource_scope, prop.destination, taint.data_class,
-							prop.usage.total_tokens, right, prop.raw_args)
-						prop.destroy()
-						return AgentOutcome{
-							run_id:               clone_run_id(req.run_id)
-							completed:            false
-							stop_reason:          .approval_required
-							steps_executed:       steps_executed
-							tool_calls_executed:  tool_calls_executed
-							replayed_steps:       replayed_steps
-							has_pending_approval: true
-							pending_approval:     pending
-							total_usage:          total_usage
-							initialized:          true
+					if sk := spec_kind {
+						if sr := spec_right {
+							mut has_right := true
+							cap_reg.check(req.capability, sr, prop.resource_scope) or {
+								errors.destroy_error(err)
+								has_right = false
+							}
+							if has_right {
+								pending := clone_approval_request(req.principal, prop.tool_name,
+									sk, prop.resource_scope, prop.destination, taint.data_class,
+									prop.usage.total_tokens, sr, prop.raw_args)
+								prop.destroy()
+								return AgentOutcome{
+									run_id:               clone_run_id(req.run_id)
+									completed:            false
+									stop_reason:          .approval_required
+									steps_executed:       steps_executed
+									tool_calls_executed:  tool_calls_executed
+									replayed_steps:       replayed_steps
+									has_pending_approval: true
+									pending_approval:     pending
+									total_usage:          total_usage
+									initialized:          true
+								}
+							}
 						}
 					}
+				}
+				if matching_approval_idx >= 0 {
+					used_approvals[matching_approval_idx] = true
 				}
 				_ = session.reserve_step(&ctx, prop.idempotency_key, .tool_call, req_digest,
 					taint, prop.usage.total_tokens, 1) or {
@@ -937,15 +978,6 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 				}
 				scope := if prop.resource_scope != '' { prop.resource_scope } else { '/sandbox' }
 				dest := if prop.destination != '' { prop.destination } else { 'local.sandbox' }
-				mut matching_approval := ?guard.ApprovalToken(none)
-				for ap in req.approvals {
-					if ap.is_valid() && ap.action == 'sandbox_exec'
-						&& ap.subject == req.principal.subject
-						&& ap.tenant_id == req.principal.tenant_id {
-						matching_approval = ap
-						break
-					}
-				}
 				if g.remaining_receipt_capacity() <= 0 {
 					prop.destroy()
 					return errors.new_literal(err_sandbox_required, .limit_exceeded, 'guard receipt capacity exhausted')
@@ -960,6 +992,22 @@ fn (a &Agent) run_loop(mut ctx bctx.Context, req AgentRequest, mut g guard.Guard
 					input_provenance:          taint
 					estimated_cost:            1
 					required_capability_right: capabilities.right_exec
+				}
+				mut matching_approval := ?guard.ApprovalToken(none)
+				mut matching_approval_idx := -1
+				for ap_idx := 0; ap_idx < req.approvals.len; ap_idx++ {
+					if used_approvals[ap_idx] {
+						continue
+					}
+					ap := req.approvals[ap_idx]
+					if g.is_approval_eligible(ap, eff_req) {
+						matching_approval = ap
+						matching_approval_idx = ap_idx
+						break
+					}
+				}
+				if matching_approval_idx >= 0 {
+					used_approvals[matching_approval_idx] = true
 				}
 				permit := g.authorize(&ctx, eff_req, mut cap_reg, req.capability, matching_approval) or {
 					errors.destroy_error(err)

@@ -42,6 +42,14 @@ leaks** across all unit tests, law tests, external probes, and examples.
   `lease.destroy()` to release its owned tenant string. `RadixPrefixCache` owns
   its flat token pool, edge/namespace tables, per-tenant eviction heaps, and
   lease slot map, releasing all storage idempotently in `destroy()`.
+- **`ai.guard`:** `Guard` owns deep-cloned approval, permit, egress-rule, and
+  receipt records freed idempotently in `destroy()`. `ApprovalToken` returned by
+  `ApprovalIssuer.issue(req)` borrows `subject`/`action` views from `req` until
+  registered; register the token via `Guard.register_approval` before destroying
+  an owned `ApprovalRequest` (such as `AgentOutcome.pending_approval`). After
+  registration, `Guard.is_approval_eligible`, `Guard.authorize`, and
+  `ApprovalToken.matches_effect` never dereference borrowed string fields on the
+  caller token handle.
 - **`ai.serving`:** `ServingScheduler` acquires a `kvcache.CacheLease` on
   `admit` and unconditionally releases it on `complete_request`,
   `cancel_request`, or scheduler teardown.

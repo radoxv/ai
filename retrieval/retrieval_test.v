@@ -476,3 +476,131 @@ fn test_reranker_never_sees_unauthorized_chunks() ! {
 	unsafe { free(r2) }
 	assert rec.texts.len == 0
 }
+
+fn test_search_rerank_overflow_guards_and_large_eval_k() ! {
+	he_val := new_hash_embedder(16, 'hash-ovf-v1')!
+	mut he := unsafe { &HashEmbedder(malloc(int(sizeof(HashEmbedder)))) }
+	unsafe {
+		*he = he_val
+	}
+	defer {
+		unsafe { free(he) }
+	}
+	mut cfg := make_retriever_cfg(hash_embedder_ref(he), 16)
+	cfg = RetrieverConfig{
+		...cfg
+		max_top_k: max_int
+	}
+	ret_val := new_retriever(cfg)!
+	mut ret := unsafe { &Retriever(malloc(int(sizeof(Retriever)))) }
+	unsafe {
+		*ret = ret_val
+	}
+	defer {
+		ret.destroy()
+		unsafe { free(ret) }
+	}
+	ctx_val := bctx.background()
+	mut ctx := unsafe { &bctx.Context(malloc(int(sizeof(bctx.Context)))) }
+	unsafe {
+		*ctx = ctx_val
+	}
+	defer {
+		ctx.destroy()
+		unsafe { free(ctx) }
+	}
+	ret.add_chunk(ctx, ChunkSpec{
+		doc_id:         1
+		chunk_id:       1
+		source_uri:     'doc://1'
+		byte_start:     0
+		byte_end:       12
+		text:           'alpha beta 1'
+		tenant_id:      'tenant-1'
+		data_class:     .internal
+		schema_version: 1
+	})!
+	ret.add_chunk(ctx, ChunkSpec{
+		doc_id:         2
+		chunk_id:       1
+		source_uri:     'doc://2'
+		byte_start:     0
+		byte_end:       12
+		text:           'alpha beta 2'
+		tenant_id:      'tenant-1'
+		data_class:     .internal
+		schema_version: 1
+	})!
+
+	allow_val := bitset.new_bitmap(bitset.BitmapConfig{
+		max_containers: 16
+	})!
+	mut allow := unsafe { &bitset.Bitmap(malloc(int(sizeof(bitset.Bitmap)))) }
+	unsafe {
+		*allow = allow_val
+	}
+	defer {
+		allow.destroy()
+		unsafe { free(allow) }
+	}
+	_ = allow.add(1)!
+	_ = allow.add(2)!
+
+	mut rec := unsafe { &RerankRecorder(malloc(int(sizeof(RerankRecorder)))) }
+	unsafe {
+		*rec = RerankRecorder{
+			texts: []string{cap: 4}
+		}
+	}
+	defer {
+		unsafe {
+			rec.texts.free()
+			free(rec)
+		}
+	}
+
+	// 1. k > max_int / 2 with reranker MUST NOT trigger signed integer overflow in k * 2.
+	rr_ok := RerankerRef{
+		self:          voidptr(rec)
+		rerank_fn:     recording_rerank_fn
+		version:       'rec-ok'
+		cost_per_item: 1
+	}
+	res_val := ret.search_with_rerank(ctx, 'alpha beta', max_int / 2 + 1, allow, rr_ok)!
+	mut res := unsafe { &RetrievalResult(malloc(int(sizeof(RetrievalResult)))) }
+	unsafe {
+		*res = res_val
+	}
+	defer {
+		res.destroy()
+		unsafe { free(res) }
+	}
+	assert res.len() == 2
+
+	// 2. Large k in evaluate_against MUST NOT attempt unbounded O(k) allocation.
+	rel := [u32(1)]
+	defer {
+		unsafe { rel.free() }
+	}
+	ev := res.evaluate_against(rel, 1_000_000_000)!
+	assert ev.hits_at_k == 1
+	assert ev.recall_at_k == 1.0
+
+	// 3. Rerank cost multiplication overflow (2 * max_u64) MUST fail closed BEFORE invoking rerank_fn.
+	before_ovf_calls := rec.texts.len
+	rr_ovf := RerankerRef{
+		self:          voidptr(rec)
+		rerank_fn:     recording_rerank_fn
+		version:       'rec-ovf'
+		cost_per_item: max_u64
+	}
+	if mut res_bad := ret.search_with_rerank(ctx, 'alpha beta', 2, allow, rr_ovf) {
+		res_bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert rec.texts.len == before_ovf_calls
+}

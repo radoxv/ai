@@ -16,11 +16,11 @@ revocation, resource budget reservation, and redacted hash-chained receipts.
 - Honest boundary predicates: `is_drift_approval() == false`, `enforces_in_model_alignment() == false`
 - `EffectKind`, `TlsMode`, `ApprovalMode`, `EffectRequest` (`validate() !`)
 - `EgressRule`, `EgressPolicy` (`validate() !`, `default_deny` must be `true`)
-- `ApprovalRequest`, `ApprovalIssuerConfig`, `ApprovalIssuer` (`new_approval_issuer`, `issue`), `ApprovalToken` (`is_valid() bool`)
+- `ApprovalRequest`, `ApprovalIssuerConfig`, `ApprovalIssuer` (`new_approval_issuer`, `issue`), `ApprovalToken` (`is_valid() bool`, `matches_effect(req EffectRequest) bool`)
 - `Permit` (`is_valid() bool`, `permit_id() u64`)
 - `Receipt` (`is_valid() bool`)
 - `GuardConfig` (`validate() !`; binds `tenant_id` and `security.AuditConfig`)
-- `Guard` (`new_guard`, `guard_id`, `register_approval`, `authorize`, `verify_and_consume_permit`, `revoke_permit`, `check_destination`, `reserve_tokens`, `reserve_effects`, `validate_tool_result`, `record_receipt`, `verify_audit_log`, `destroy`)
+- `Guard` (`new_guard`, `guard_id`, `register_approval`, `is_approval_eligible`, `authorize`, `verify_and_consume_permit`, `revoke_permit`, `check_destination`, `reserve_tokens`, `reserve_effects`, `validate_tool_result`, `record_receipt`, `verify_audit_log`, `destroy`)
 
 ## Invariants & Ownership
 

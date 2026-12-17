@@ -304,3 +304,85 @@ fn test_negative_zero_uncertainty_fact_domain_mismatch_and_cancel() ! {
 		errors.destroy_error(err)
 	}
 }
+
+struct HugeUncProvider {}
+
+fn huge_unc_step(self voidptr, ctx &bctx.Context, step int, state []f64, action []f64) !PredictedStep {
+	_ = self
+	_ = ctx
+	_ = state
+	_ = action
+	mean := [0.0, 0.0]
+	sd := [1.0, 1.0]
+	defer {
+		unsafe {
+			mean.free()
+			sd.free()
+		}
+	}
+	return new_predicted_step(step, mean, sd, 1e308)
+}
+
+fn test_uncertainty_sum_overflow_fails_closed() ! {
+	spec := WorldModelSpec{
+		model_id:     'wm-ovf'
+		version:      '1.0.0'
+		model_digest: ai.digest_str('wm-ovf-bytes')
+		domain:       'cartpole'
+		state_dim:    2
+		action_dim:   1
+		max_horizon:  4
+	}
+	init := [0.0, 0.0]
+	a0 := [0.0]
+	a1 := [0.0]
+	actions := [a0, a1]
+	o0 := [0.0, 0.0]
+	o1 := [0.0, 0.0]
+	obs := [o0, o1]
+	defer {
+		unsafe {
+			init.free()
+			a0.free()
+			a1.free()
+			actions.free()
+			o0.free()
+			o1.free()
+			obs.free()
+		}
+	}
+	scen := Scenario{
+		scenario_id:         'scen-ovf'
+		domain:              'cartpole'
+		source:              .synthetic_sim
+		dataset_digest:      ai.digest_str('ds-ovf')
+		initial_state:       init
+		actions:             actions
+		observed_trajectory: obs
+		provenance:          ai.ProvenanceTag{
+			origin:     .synthetic_simulation
+			data_class: .internal
+			source_id:  'sim-ovf'
+			tenant_id:  't1'
+		}
+	}
+	hp := HugeUncProvider{}
+	href := WorldModelProviderRef{
+		self:        voidptr(&hp)
+		step_fn:     huge_unc_step
+		provider_id: 'huge-unc'
+		version:     '0.1.0'
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	if mut rep := evaluate_scenario(&ctx, spec, &scen, href) {
+		rep.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+}

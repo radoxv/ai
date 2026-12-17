@@ -551,4 +551,16 @@ fn test_negative_cases_gt_mismatch_nan_canceled_provider_fail() ! {
 		assert errors.category_of(err) == .invalid_input
 		errors.destroy_error(err)
 	}
+	prov_state.bad_dim = false
+
+	// Unset expected_domain MUST fail closed BEFORE invoking provider.infer_fn.
+	calls_before := prov_state.calls
+	if _ := evaluate_offline(&ctx, &batch, ok_gt, 5500, .unset, obs_limits, envelope, pref) {
+		assert false
+	} else {
+		assert errors.code_of(err) == embodied.err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	assert prov_state.calls == calls_before
 }
