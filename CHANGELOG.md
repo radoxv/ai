@@ -172,3 +172,7 @@ Release timestamps live in Git tags and GitHub Releases.
 - Verify 0 ASan/LSan/UBSan leaks under `-gc none`, 0 `vlint` diagnostics,
   external `VMODULES` probe (`make ext-probe`), Windows cross-check, and 22
   DRIFT behavioural contracts (`ai-api@1`).
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
