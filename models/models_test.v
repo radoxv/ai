@@ -109,6 +109,69 @@ fn test_zero_policy_and_manifest_validation_fail_closed() {
 	}
 }
 
+fn test_spdx_admission_is_optional_and_matches_exactly() ! {
+	payload := [u8(1), 2]
+	defer {
+		unsafe { payload.free() }
+	}
+	mut manifest := make_test_manifest(payload, .fp16, .permissive_oss, true, 'bpe-v1')
+	defer {
+		manifest.destroy()
+	}
+	policy := make_test_policy('bpe-v1')
+	defer {
+		unsafe {
+			policy.allowed_licenses.free()
+			policy.allowed_quantizations.free()
+		}
+	}
+	mut unrestricted := verify_manifest(manifest, payload, policy)!
+	unrestricted.destroy()
+	for id in ['Apache-2.0', 'MIT', 'apache-2.0', 'MIT\n']! {
+		ids := [id]
+		defer {
+			unsafe { (&array(&ids)).free() }
+		}
+		restricted := ModelPolicy{
+			...policy
+			allowed_spdx_ids: ids
+		}
+		if mut model := verify_manifest(manifest, payload, restricted) {
+			model.destroy()
+			assert id == 'Apache-2.0'
+		} else {
+			assert id != 'Apache-2.0'
+			assert errors.code_of(err) == (if id == 'MIT\n' {
+				err_invalid_config
+			} else {
+				err_license_denied
+			})
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_model_license_requires_printable_ascii_spdx_id() ! {
+	license := ModelLicense{
+		spdx_id:    '(MIT OR Apache-2.0)'
+		origin_url: 'https://example.org/model'
+		class:      .permissive_oss
+	}
+	license.validate()!
+	for id in ['', 'MIT\n', 'MIT\x00', 'MIT\x7f', 'MÍT']! {
+		invalid := ModelLicense{
+			...license
+			spdx_id: id
+		}
+		if _ := invalid.validate() {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_manifest
+			errors.destroy_error(err)
+		}
+	}
+}
+
 fn test_verify_manifest_policy_and_digest_enforcement() {
 	payload := [u8(0x10), 0x20, 0x30, 0x40, 0x50]
 	defer {

@@ -24,6 +24,13 @@ before admission/loading.
 ## Invariants & Ownership
 
 - SHA-256 artifact digest, artifact byte limit, license allowlist, commercial-use requirement, quantization allowlist, and tokenizer compatibility are verified **before** admitting a model into `ModelRegistry`.
+- A non-empty `ModelPolicy.allowed_spdx_ids` also requires an exact, case-sensitive
+  match on the printable ASCII `ModelLicense.spdx_id` string. An empty list adds
+  no restriction to the license class and commercial-use checks. This is a
+  string allowlist, not an SPDX expression parser.
+- For `verify_manifest_digest`, measure SHA-256 and size from the same pinned
+  file descriptor used to load the model, and prevent in-place modification
+  between measurement and use. Reopening by path does not satisfy this contract.
 - Rejected admissions never mutate registry state (error atomicity).
 - Manifest JSON parsing enforces explicit `codec.json.JsonLimits` and `.reject` duplicate keys.
 - `ModelRegistry` owns deep-cloned entries; `destroy()` frees all stored strings and specs idempotently.
