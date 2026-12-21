@@ -669,16 +669,42 @@ fn test_replay_enforces_step_payload_limits_and_tenant_isolation() ! {
 }
 
 fn test_open_run_readonly_and_lookup_recorded_owned() ! {
-	jpath := '.build/test_runs_readonly.jrnl'
-	missing_path := '.build/test_runs_readonly_missing.jrnl'
-	empty_path := '.build/test_runs_readonly_empty.jrnl'
-	for p in [jpath, missing_path, empty_path] {
+	td := os.temp_dir()
+	defer {
+		unsafe { td.free() }
+	}
+	pid := os.getpid()
+	jpath := '${td}${os.path_separator}ai_runs_test_readonly_${pid}.jrnl'
+	missing_path := '${td}${os.path_separator}ai_runs_test_readonly_missing_${pid}.jrnl'
+	empty_path := '${td}${os.path_separator}ai_runs_test_readonly_empty_${pid}.jrnl'
+	defer {
+		unsafe {
+			jpath.free()
+			missing_path.free()
+			empty_path.free()
+		}
+	}
+	for i := 0; i < 3; i++ {
+		p := if i == 0 {
+			jpath
+		} else if i == 1 {
+			missing_path
+		} else {
+			empty_path
+		}
 		if os.exists(p) {
 			os.rm(p) or { errors.destroy_error(err) }
 		}
 	}
 	defer {
-		for p in [jpath, missing_path, empty_path] {
+		for i := 0; i < 3; i++ {
+			p := if i == 0 {
+				jpath
+			} else if i == 1 {
+				missing_path
+			} else {
+				empty_path
+			}
 			if os.exists(p) {
 				os.rm(p) or { errors.destroy_error(err) }
 			}
