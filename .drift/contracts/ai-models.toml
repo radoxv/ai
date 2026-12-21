@@ -84,8 +84,22 @@ then.ok = false
 then.error_code = "150111"
 then.category = "limit_exceeded"
 
+[cases.spdx-allowlist-is-optional-exact-and-atomic]
+at = ["unit"]
+writes = []
+when.operation = "models_spdx_allowlist"
+when.samples = ["", "Apache-2.0", "MIT", "apache-2.0", "MIT\n"]
+then.items = [0, 1, 0, 1, 150105, 0, 150105, 0, 150101, 0]
+
+[cases.spdx-id-rejects-non-printable-ascii]
+at = ["unit"]
+writes = []
+when.operation = "models_spdx_charset"
+when.samples = ["(MIT OR Apache-2.0)", "", "MIT\n", "MIT\u0000", "MIT\u007F", "MÍT"]
+then.items = [0, 150103, 150103, 150103, 150103, 150103]
+
 [approval]
-behavior_ref = "dr2b:1d4aa6a22584"
+behavior_ref = "dr2b:b1dc96e24aaf"
 assurance_ref = "dr2a:5a314d1e48d5"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T20:10:27Z
+at = 2026-12-21T02:20:38Z

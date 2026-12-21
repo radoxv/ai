@@ -34,6 +34,28 @@ fn verdict_str(v eval.RegressionVerdict) string {
 	}
 }
 
+fn drift_split_dataset(split eval.DatasetSplit, unit string, question string) !eval.Dataset {
+	examples := [eval.Example{
+		unit_id:       unit
+		input_text:    question
+		expected_text: 'answer'
+		split:         split
+	}]
+	defer {
+		unsafe { examples.free() }
+	}
+	return eval.new_dataset('ds', 'v1', split, examples)
+}
+
+fn disjoint_splits_code(left &eval.Dataset, right &eval.Dataset) int {
+	eval.check_disjoint_splits(left, right) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return code
+	}
+	return 0
+}
+
 fn run_ai_eval_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -46,6 +68,10 @@ fn run_ai_eval_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut bool_sec := false
 	mut text_out := ''
 	observed_writes := []string{}
+	mut items_out := []json2.Any{}
+	defer {
+		unsafe { items_out.free() }
+	}
 
 	limits := json.JsonLimits{
 		max_bytes:        8192
@@ -60,6 +86,34 @@ fn run_ai_eval_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	}
 
 	match op {
+		'eval_disjoint_splits' {
+			question := ctx.when_str(case_id, 'text_arg')!
+			mut valid := drift_split_dataset(.validation, 'unit-a', question)!
+			defer {
+				valid.destroy()
+			}
+			mut distinct := drift_split_dataset(.holdout, 'unit-b', 'distinct question')!
+			defer {
+				distinct.destroy()
+			}
+			mut same_unit := drift_split_dataset(.holdout, 'unit-a', 'distinct question')!
+			defer {
+				same_unit.destroy()
+			}
+			mut same_content := drift_split_dataset(.holdout, 'unit-b', question)!
+			defer {
+				same_content.destroy()
+			}
+			uninitialized := eval.Dataset{}
+			items_out = [
+				json2.Any(disjoint_splits_code(&valid, &distinct)),
+				json2.Any(disjoint_splits_code(&distinct, &valid)),
+				json2.Any(disjoint_splits_code(&valid, &same_unit)),
+				json2.Any(disjoint_splits_code(&same_content, &valid)),
+				json2.Any(disjoint_splits_code(&valid, &valid)),
+				json2.Any(disjoint_splits_code(&valid, &uninitialized)),
+			]
+		}
 		'eval_zero_policy' {
 			if _ := (eval.RegressionPolicy{}).validate() {
 				ok = true
@@ -572,6 +626,9 @@ fn run_ai_eval_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['bool_output'] = json2.Any(bool_out)
 	obs_map['bool_secondary'] = json2.Any(bool_sec)
 	obs_map['text_output'] = json2.Any(text_out)
+	if items_out.len > 0 {
+		obs_map['items'] = json2.Any(items_out)
+	}
 	obs := json2.Any(obs_map).json_str()
 	defer {
 		unsafe {
@@ -599,6 +656,7 @@ fn test_ai_eval_contract() ! {
 		'zero-regression-policy-fails-closed',
 		'boundary-flags-pure-v-no-plumbline-dep',
 		'train-eval-split-leakage-detected',
+		'disjoint-validation-holdout-rejects-unit-and-content-leakage',
 		'suite-computes-wilson-ci-and-redacted-traces',
 		'suite-detects-regression-below-threshold',
 		'riskweir-policy-meta-rejects-invalid-q-ge-theta0',

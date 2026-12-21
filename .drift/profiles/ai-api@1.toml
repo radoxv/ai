@@ -10,6 +10,7 @@ int_arg = { type = "int" }
 int_limit = { type = "int" }
 float_input = { type = "num" }
 flag = { type = "bool" }
+samples = { type = "array" }
 
 [schema.then]
 ok = { type = "bool", ptr = "/ok" }
@@ -21,3 +22,4 @@ int_secondary = { type = "int", ptr = "/int_secondary" }
 bool_output = { type = "bool", ptr = "/bool_output" }
 bool_secondary = { type = "bool", ptr = "/bool_secondary" }
 text_output = { type = "string", ptr = "/text_output" }
+items = { type = "array", ptr = "/items" }

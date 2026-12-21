@@ -73,8 +73,18 @@ then.ok = false
 then.error_code = "150005"
 then.category = "invalid_input"
 
+[cases.safe-id-rejects-prompt-delimiters-keeps-uri-punctuation]
+at = ["unit"]
+writes = []
+when.operation = "ai_safe_id"
+when.samples = [
+  "a<b", "a>b", "a|b", "<|assistant|>", "<s>", "<<SYS>>", "<start_of_turn>",
+  "https://[2001:db8::1]:8443/models/v1.0-alpha_beta",
+]
+then.items = [false, false, false, false, false, false, false, true]
+
 [approval]
-behavior_ref = "dr2b:eb678ded036e"
+behavior_ref = "dr2b:9a420faf3793"
 assurance_ref = "dr2a:ed7d290054c6"
 by = "Lukasz Radkiewicz"
-at = 2026-12-13T10:10:36Z
+at = 2026-12-21T02:20:38Z

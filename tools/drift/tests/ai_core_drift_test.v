@@ -208,8 +208,19 @@ fn run_ai_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut bool_sec := false
 	mut text_out := ''
 	observed_writes := []string{}
+	mut items_out := []json2.Any{}
+	defer {
+		unsafe { items_out.free() }
+	}
 
 	match op {
+		'ai_safe_id' {
+			samples := ctx.when_any(case_id, 'samples')!.as_array()
+			items_out = []json2.Any{cap: samples.len}
+			for sample in samples {
+				items_out << json2.Any(ai.is_safe_id(sample.str()))
+			}
+		}
 		'ai_boundary_flags' {
 			bool_out = ai.has_ambient_authority() || ai.has_physical_actuation_authority()
 				|| ai.is_drift_release_gate() || ai.guarantees_cross_hardware_determinism()
@@ -329,6 +340,9 @@ fn run_ai_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['bool_output'] = json2.Any(bool_out)
 	obs_map['bool_secondary'] = json2.Any(bool_sec)
 	obs_map['text_output'] = json2.Any(text_out)
+	if items_out.len > 0 {
+		obs_map['items'] = json2.Any(items_out)
+	}
 	obs := json2.Any(obs_map).json_str()
 	defer {
 		unsafe {
@@ -378,6 +392,7 @@ fn test_vmod_version_parser_semantics() {
 fn test_ai_core_contract() ! {
 	cases := [
 		'boundary-flags-are-honest',
+		'safe-id-rejects-prompt-delimiters-keeps-uri-punctuation',
 		'unset-provenance-fails-closed',
 		'taint-lattice-untrusted-dominates-trusted',
 		'cross-tenant-provenance-combine-rejected',

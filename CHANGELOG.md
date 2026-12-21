@@ -175,6 +175,8 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+- **DRIFT:** Bind identifier delimiters, SPDX admission, and arbitrary disjoint-split checks to DRIFT.
+
 - **`ai`:** reject `<`, `>`, and `|` in identifiers to keep prompt delimiters out of IDs.
 - **`ai.models`:** add an optional exact SPDX ID allowlist, validate printable ASCII license IDs, and document the pinned-descriptor requirement for precomputed digests.
 - **`ai.eval`:** add `check_disjoint_splits` for leakage checks between any distinct splits.
