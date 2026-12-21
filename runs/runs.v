@@ -29,6 +29,7 @@ pub const err_deadline_exceeded = 151213
 pub const err_uncertain_step = 151214
 pub const err_request_digest_mismatch = 151215
 pub const err_not_found = 151216
+pub const err_read_only = 151217
 pub const err_not_implemented = 151299
 
 // StepKind classifies durable steps recorded in a RunSession journal.
@@ -89,6 +90,58 @@ pub:
 	recorded_at_ns  u64
 }
 
+// RecordedResult is an owned deep copy of a persisted step result that outlives its RunSession.
+// Call destroy() idempotently under -gc none.
+pub struct RecordedResult {
+pub:
+	step_seq        u64
+	idempotency_key string
+	kind            StepKind
+	status          StepStatus
+	request_digest  inspect.Digest
+	payload         []u8
+	error_code      int
+	provenance      ai.ProvenanceTag
+	tokens_used     u64
+	effects_used    u64
+	recorded_at_ns  u64
+mut:
+	initialized bool
+}
+
+// view returns a borrowed RecordedResultView valid while r remains alive.
+pub fn (r &RecordedResult) view() RecordedResultView {
+	if !r.initialized {
+		return RecordedResultView{}
+	}
+	return RecordedResultView{
+		step_seq:        r.step_seq
+		idempotency_key: r.idempotency_key
+		kind:            r.kind
+		status:          r.status
+		request_digest:  r.request_digest
+		payload:         r.payload
+		error_code:      r.error_code
+		provenance:      r.provenance
+		tokens_used:     r.tokens_used
+		effects_used:    r.effects_used
+		recorded_at_ns:  r.recorded_at_ns
+	}
+}
+
+// destroy releases all heap memory owned by RecordedResult idempotently under -gc none.
+pub fn (mut r RecordedResult) destroy() {
+	if !r.initialized {
+		return
+	}
+	r.initialized = false
+	free_str(r.idempotency_key)
+	free_str(r.provenance.source_id)
+	free_str(r.provenance.tenant_id)
+	free_bytes(r.payload)
+	r = RecordedResult{}
+}
+
 // RunCheckpoint captures durable run progress and a SHA-256 digest of recorded step history.
 pub struct RunCheckpoint {
 pub:
@@ -134,6 +187,7 @@ pub struct RunSession {
 mut:
 	initialized  bool
 	closed       bool
+	read_only    bool
 	run_id       RunId
 	cfg          RunStoreConfig
 	jrn          journal.Journal
@@ -371,7 +425,11 @@ fn to_receipt_status(s StepStatus) state.ReceiptStatus {
 
 fn map_journal_err(err IError) IError {
 	code := errors.code_of(err)
+	cat := errors.category_of(err)
 	errors.destroy_error(err)
+	if code == journal.err_read_only {
+		return errors.new_literal(err_read_only, .invalid_input, 'run session is read-only')
+	}
 	if code == journal.err_corrupt_record {
 		return errors.new_literal(err_corrupt_journal, .corrupt, 'corrupt journal record')
 	}
@@ -383,6 +441,9 @@ fn map_journal_err(err IError) IError {
 	}
 	if code == journal.err_deadline_exceeded {
 		return errors.new_literal(err_deadline_exceeded, .timeout, 'journal deadline exceeded')
+	}
+	if cat == .not_found {
+		return errors.new_literal(err_not_found, .not_found, 'run journal not found')
 	}
 	return errors.new_literal(err_io_failed, .unavailable, 'journal I/O failed')
 }
@@ -923,12 +984,19 @@ fn replay_journal_records(ctx &bctx.Context, run_id RunId, max_steps int, max_pa
 	return saw_header
 }
 
-fn open_or_resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig, require_existing bool) !RunSession {
+fn open_or_resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig, require_existing bool, read_only bool) !RunSession {
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	run_id.validate()!
 	cfg.validate()!
-	jrn_val := journal.open_file(cfg.journal_path, cfg.journal_cfg) or {
-		return map_journal_err(err)
+	if read_only && cfg.journal_cfg.recovery != .strict_fail {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'open_run_readonly requires RecoveryMode.strict_fail')
+	}
+	jrn_val := if read_only {
+		journal.open_file_readonly(cfg.journal_path, cfg.journal_cfg) or {
+			return map_journal_err(err)
+		}
+	} else {
+		journal.open_file(cfg.journal_path, cfg.journal_cfg) or { return map_journal_err(err) }
 	}
 	mut jrn := unsafe { &journal.Journal(malloc(int(sizeof(journal.Journal)))) }
 	unsafe {
@@ -1047,6 +1115,7 @@ fn open_or_resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig, requi
 	return RunSession{
 		initialized:  true
 		closed:       false
+		read_only:    read_only
 		run_id:       RunId{
 			tenant_id: clone_str(run_id.tenant_id)
 			id:        clone_str(run_id.id)
@@ -1062,12 +1131,22 @@ fn open_or_resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig, requi
 
 // open_run creates or opens a durable RunSession for run_id backed by storage.journal.
 pub fn open_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig) !RunSession {
-	return open_or_resume_run(ctx, run_id, cfg, false)
+	return open_or_resume_run(ctx, run_id, cfg, false, false)
 }
 
 // resume_run reopens an existing durable RunSession, recovering recorded steps and budgets without re-executing effects.
 pub fn resume_run(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig) !RunSession {
-	return open_or_resume_run(ctx, run_id, cfg, true)
+	return open_or_resume_run(ctx, run_id, cfg, true, false)
+}
+
+// open_run_readonly opens an existing durable RunSession in read-only replay mode backed by
+// journal.open_file_readonly. Requires cfg.journal_cfg.recovery == .strict_fail (rejecting
+// .truncate_corrupt_tail with err_invalid_config so corrupt tails are never silently discarded).
+// Never writes headers, truncates, or holds the OS file descriptor open. All mutating operations
+// (reserve_step, finalize_step, reconcile_step, record_step, checkpoint) fail closed with
+// err_read_only.
+pub fn open_run_readonly(ctx &bctx.Context, run_id RunId, cfg RunStoreConfig) !RunSession {
+	return open_or_resume_run(ctx, run_id, cfg, true, true)
 }
 
 // is_valid reports whether RunSession is initialized and open.
@@ -1120,12 +1199,52 @@ pub fn (s &RunSession) lookup_recorded(idempotency_key string) ?RecordedResultVi
 	return none
 }
 
+// lookup_recorded_owned returns an owned deep copy of a recorded step result if idempotency_key
+// was already recorded. The returned RecordedResult does not borrow from s; call destroy() idempotently.
+pub fn (s &RunSession) lookup_recorded_owned(idempotency_key string) ?RecordedResult {
+	if !s.is_valid() || idempotency_key == '' {
+		return none
+	}
+	for st in s.steps {
+		if st.idempotency_key == idempotency_key {
+			return RecordedResult{
+				step_seq:        st.step_seq
+				idempotency_key: clone_str(st.idempotency_key)
+				kind:            st.kind
+				status:          st.status
+				request_digest:  st.request_digest
+				payload:         clone_bytes(st.payload)
+				error_code:      st.error_code
+				provenance:      ai.ProvenanceTag{
+					origin:         st.provenance.origin
+					data_class:     st.provenance.data_class
+					source_id:      clone_str(st.provenance.source_id)
+					tenant_id:      clone_str(st.provenance.tenant_id)
+					content_digest: st.provenance.content_digest
+				}
+				tokens_used:     st.tokens_used
+				effects_used:    st.effects_used
+				recorded_at_ns:  st.recorded_at_ns
+				initialized:     true
+			}
+		}
+	}
+	return none
+}
+
 fn (s &RunSession) check_open() ! {
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'run session is uninitialized')
 	}
 	if s.closed {
 		return errors.new_literal(err_closed, .closed, 'run session is closed')
+	}
+}
+
+fn (s &RunSession) check_writable() ! {
+	s.check_open()!
+	if s.read_only {
+		return errors.new_literal(err_read_only, .invalid_input, 'run session is read-only')
 	}
 }
 
@@ -1167,7 +1286,7 @@ fn (mut s RunSession) release_budgets(tokens_used u64, effects_used u64) {
 
 // reserve_step durably persists an .uncertain reservation BEFORE external side-effect dispatch.
 pub fn (mut s RunSession) reserve_step(ctx &bctx.Context, idempotency_key string, kind StepKind, request_digest inspect.Digest, provenance ai.ProvenanceTag, tokens_used u64, effects_used u64) !u64 {
-	s.check_open()!
+	s.check_writable()!
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	if !ai.is_safe_id(idempotency_key) || kind == .unset {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid reserve_step arguments')
@@ -1265,7 +1384,7 @@ pub fn (mut s RunSession) reserve_step(ctx &bctx.Context, idempotency_key string
 }
 
 fn (mut s RunSession) resolve_uncertain_step(ctx &bctx.Context, idempotency_key string, status StepStatus, payload []u8, error_code int) ! {
-	s.check_open()!
+	s.check_writable()!
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	if !ai.is_safe_id(idempotency_key) || (status != .succeeded && status != .failed) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'resolve requires terminal succeeded or failed status')
@@ -1342,7 +1461,7 @@ pub fn (mut s RunSession) reconcile_step(ctx &bctx.Context, idempotency_key stri
 
 // record_step enforces global budgets, deduplicates by idempotency_key, and appends to journal.
 pub fn (mut s RunSession) record_step(ctx &bctx.Context, input StepInput) !u64 {
-	s.check_open()!
+	s.check_writable()!
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	input.validate()!
 	if input.provenance.tenant_id != s.run_id.tenant_id {
@@ -1432,7 +1551,7 @@ pub fn (mut s RunSession) record_step(ctx &bctx.Context, input StepInput) !u64 {
 
 // checkpoint persists a durable snapshot marker and returns the current RunCheckpoint.
 pub fn (mut s RunSession) checkpoint(ctx &bctx.Context) !RunCheckpoint {
-	s.check_open()!
+	s.check_writable()!
 	ai.check_ctx(ctx, err_invalid_context, err_canceled, err_deadline_exceeded)!
 	mut buf := []u8{cap: 64 + s.steps.len * 32}
 	defer {

@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "ai-runs"
-intent = "Verify ai.runs: fail-closed RunStoreConfig/RunId validation, durable journaled step recording, crash-safe resume_run replaying recorded outputs without repeating side effects, idempotency deduplication, tenant mismatch rejection, and global budget enforcement."
+intent = "Verify ai.runs: fail-closed RunStoreConfig/RunId validation, durable journaled step recording, crash-safe resume_run replaying recorded outputs without repeating side effects, read-only strict_fail open_run_readonly replay, detached owned lookup_recorded_owned deep copies, idempotency deduplication, tenant mismatch rejection, and global budget enforcement."
 
 [use]
 profile = "ai-api@1"
@@ -76,8 +76,38 @@ then.error_code = ""
 then.status = "uncertain"
 then.bool_output = true
 
+[cases.open-run-readonly-replays-and-blocks-mutations]
+at = ["unit"]
+writes = []
+when.operation = "runs_open_readonly"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 151217
+then.text_output = "tool-ro-v1"
+then.bool_output = true
+
+[cases.open-run-readonly-rejects-missing-and-non-strict-recovery]
+at = ["unit"]
+writes = []
+when.operation = "runs_open_readonly_rejects"
+then.ok = false
+then.error_code = "151201"
+then.category = "invalid_input"
+then.text_output = "missing=151216|truncate=151201"
+
+[cases.lookup-recorded-owned-survives-session-destroy]
+at = ["unit"]
+writes = []
+when.operation = "runs_lookup_owned_detached"
+then.ok = true
+then.error_code = ""
+then.text_output = "detached-payload-v1"
+then.bool_output = true
+then.bool_secondary = true
+
 [approval]
-behavior_ref = "dr2b:cb697692675f"
+behavior_ref = "dr2b:ba4edd0942fe"
 assurance_ref = "dr2a:5da9dd5fd8ec"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T20:10:27Z
+at = 2026-12-21T13:26:38Z
