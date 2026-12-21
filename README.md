@@ -204,7 +204,7 @@ colliding with the repository `tools/` directory.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (22 contracts / 177
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (22 contracts / 180
 cases; any new or revised contracts stay in draft until sealed with
 `drift approve`).
 

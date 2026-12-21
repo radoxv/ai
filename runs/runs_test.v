@@ -667,3 +667,180 @@ fn test_replay_enforces_step_payload_limits_and_tenant_isolation() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_open_run_readonly_and_lookup_recorded_owned() ! {
+	jpath := '.build/test_runs_readonly.jrnl'
+	missing_path := '.build/test_runs_readonly_missing.jrnl'
+	empty_path := '.build/test_runs_readonly_empty.jrnl'
+	for p in [jpath, missing_path, empty_path] {
+		if os.exists(p) {
+			os.rm(p) or { errors.destroy_error(err) }
+		}
+	}
+	defer {
+		for p in [jpath, missing_path, empty_path] {
+			if os.exists(p) {
+				os.rm(p) or { errors.destroy_error(err) }
+			}
+		}
+	}
+
+	ctx := bctx.background()
+	rid := RunId{
+		tenant_id: 'tenant-ro'
+		id:        'run-ro-1'
+	}
+	cfg_missing := make_run_cfg(missing_path, 100, 10)!
+	if mut sm := open_run_readonly(&ctx, rid, cfg_missing) {
+		sm.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_not_found
+		assert errors.category_of(err) == .not_found
+		errors.destroy_error(err)
+	}
+	assert !os.exists(missing_path)
+
+	mut ef := os.open_file(empty_path, 'wb')!
+	ef.close()
+	cfg_empty := make_run_cfg(empty_path, 100, 10)!
+	if mut se := open_run_readonly(&ctx, rid, cfg_empty) {
+		se.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_journal
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+
+	cfg := make_run_cfg(jpath, 100, 10)!
+	payload := [u8(`o`), `k`, `!`]
+	defer {
+		unsafe { payload.free() }
+	}
+	req_dig := ai.digest_bytes(payload)
+	prov := ai.ProvenanceTag{
+		origin:         .tool_output
+		data_class:     .internal
+		source_id:      'tool-ro'
+		tenant_id:      rid.tenant_id
+		content_digest: req_dig
+	}
+	mut sw := open_run(&ctx, rid, cfg)!
+	_ = sw.record_step(&ctx, StepInput{
+		idempotency_key: 'step-ro-1'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         payload
+		error_code:      0
+		provenance:      prov
+		tokens_used:     12
+		effects_used:    1
+	})!
+	sw.close()!
+	sw.destroy()
+
+	// open_run_readonly must reject .truncate_corrupt_tail fail-closed (requires .strict_fail).
+	trunc_cfg := RunStoreConfig{
+		...cfg
+		journal_cfg: journal.JournalConfig{
+			...cfg.journal_cfg
+			recovery: journal.RecoveryMode.truncate_corrupt_tail
+		}
+	}
+	if mut st := open_run_readonly(&ctx, rid, trunc_cfg) {
+		st.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	mut sr := open_run_readonly(&ctx, rid, cfg)!
+	assert sr.is_valid()
+	assert sr.step_count() == 1
+	assert sr.tokens_used() == 12
+	assert sr.effects_used() == 1
+
+	// All mutations must fail closed with err_read_only.
+	if _ := sr.reserve_step(&ctx, 'step-ro-2', .tool_call, req_dig, prov, 1, 1) {
+		sr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_read_only
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := sr.finalize_step(&ctx, 'step-ro-1', .succeeded, payload, 0) {
+		sr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_read_only
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := sr.reconcile_step(&ctx, 'step-ro-1', .failed, payload, 1) {
+		sr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_read_only
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := sr.record_step(&ctx, StepInput{
+		idempotency_key: 'step-ro-3'
+		kind:            .tool_call
+		status:          .succeeded
+		request_digest:  req_dig
+		payload:         payload
+		error_code:      0
+		provenance:      prov
+		tokens_used:     1
+		effects_used:    1
+	}) {
+		sr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_read_only
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	if _ := sr.checkpoint(&ctx) {
+		sr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_read_only
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+
+	assert sr.lookup_recorded_owned('') == none
+	assert sr.lookup_recorded_owned('does-not-exist') == none
+	mut owned := sr.lookup_recorded_owned('step-ro-1') or {
+		sr.destroy()
+		assert false
+		return
+	}
+	// Destroy the session completely before inspecting owned copy (proves deep copy lifetime).
+	sr.close()!
+	sr.close()!
+	sr.destroy()
+	sr.destroy()
+
+	assert owned.idempotency_key == 'step-ro-1'
+	assert owned.kind == .tool_call
+	assert owned.status == .succeeded
+	assert owned.payload == payload
+	assert owned.provenance.source_id == 'tool-ro'
+	assert owned.provenance.tenant_id == 'tenant-ro'
+	assert owned.tokens_used == 12
+	assert owned.effects_used == 1
+	assert owned.request_digest.equal(req_dig)
+	v := owned.view()
+	assert v.idempotency_key == 'step-ro-1'
+	assert v.payload == payload
+	owned.destroy()
+	owned.destroy()
+}

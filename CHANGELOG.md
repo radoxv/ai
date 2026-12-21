@@ -175,6 +175,7 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+- **`ai.runs`:** add `open_run_readonly(ctx, run_id, cfg)` backed by `storage.journal.open_file_readonly` (requires `cfg.journal_cfg.recovery == .strict_fail`, rejecting `.truncate_corrupt_tail` with `err_invalid_config`; fails closed on `ENOENT` with `err_not_found`, empty/corrupt journals, and all mutations `reserve_step`/`finalize_step`/`reconcile_step`/`record_step`/`checkpoint` with `err_read_only`), and add `RunSession.lookup_recorded_owned(idempotency_key)` returning an owned deep-copied `RecordedResult` (with `.view()` and idempotent `.destroy()`) that outlives its `RunSession` under `-gc none`.
 - **DRIFT:** Bind identifier delimiters, SPDX admission, and arbitrary disjoint-split checks to DRIFT.
 
 - **`ai`:** reject `<`, `>`, and `|` in identifiers to keep prompt delimiters out of IDs.

@@ -62,22 +62,10 @@ fn run_ai_runs_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut text_out := ''
 	observed_writes := []string{}
 
-	td := os.temp_dir()
+	jpath := '.build/ai_runs_drift_${case_id}_${os.getpid()}.jrnl'
 	defer {
-		unsafe { td.free() }
-	}
-	jpath := if td.ends_with('/') {
-		'${td}ai_runs_drift_${case_id}_${os.getpid()}.jrnl'
-	} else {
-		'${td}/ai_runs_drift_${case_id}_${os.getpid()}.jrnl'
-	}
-	defer {
-		os.rm(jpath) or {
-			msg := err.msg()
-			unsafe {
-				err.free()
-				msg.free()
-			}
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
 		}
 		unsafe { jpath.free() }
 	}
@@ -290,6 +278,118 @@ fn run_ai_runs_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'runs_open_readonly', 'runs_lookup_owned_detached' {
+			cfg := drift_run_cfg(jpath, 100, 5)!
+			rid := runs.RunId{
+				tenant_id: 'tenant-a'
+				id:        'run-drift'
+			}
+			readonly := op == 'runs_open_readonly'
+			key := if readonly { 'step-ro' } else { 'step-owned' }
+			payload := if readonly { 'tool-ro-v1'.bytes() } else { 'detached-payload-v1'.bytes() }
+			defer {
+				unsafe { payload.free() }
+			}
+			input := runs.StepInput{
+				idempotency_key: key
+				kind:            .tool_call
+				status:          .succeeded
+				request_digest:  req_dig
+				payload:         payload
+				provenance:      prov
+				tokens_used:     1
+				effects_used:    1
+			}
+			mut sess := runs.open_run(&bctx_bg, rid, cfg)!
+			defer {
+				sess.destroy()
+			}
+			_ = sess.record_step(&bctx_bg, input)!
+			if readonly {
+				sess.close()!
+				mut reader := runs.open_run_readonly(&bctx_bg, rid, cfg)!
+				defer {
+					reader.destroy()
+				}
+				rec := reader.lookup_recorded(key) or { return error('missing recorded step-ro') }
+				int_out = i64(reader.step_count())
+				text_out = rec.payload.bytestr()
+
+				mut reserve_code := 0
+				mut checkpoint_code := 0
+				if _ := reader.record_step(&bctx_bg, runs.StepInput{
+					...input
+					idempotency_key: 'step-blocked-record'
+				}) {
+				} else {
+					int_sec = i64(errors.code_of(err))
+					errors.destroy_error(err)
+				}
+				if _ := reader.reserve_step(&bctx_bg, 'step-blocked-reserve', .tool_call,
+					req_dig, prov, 1, 1) {
+				} else {
+					reserve_code = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				if _ := reader.checkpoint(&bctx_bg) {
+				} else {
+					checkpoint_code = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				bool_out = int_sec == runs.err_read_only && reserve_code == runs.err_read_only
+					&& checkpoint_code == runs.err_read_only
+			} else {
+				mut owned := sess.lookup_recorded_owned(key) or {
+					return error('missing owned step-owned')
+				}
+				sess.destroy()
+				view := owned.view()
+				text_out = view.payload.bytestr()
+				bool_out = view.idempotency_key == key
+				owned.destroy()
+				owned.destroy()
+				cleared := owned.view()
+				bool_sec = cleared.idempotency_key == '' && cleared.payload.len == 0
+			}
+		}
+		'runs_open_readonly_rejects' {
+			cfg := drift_run_cfg(jpath, 100, 5)!
+			rid := runs.RunId{
+				tenant_id: 'tenant-a'
+				id:        'run-ro-reject'
+			}
+			mut missing_code := 0
+			if mut missing := runs.open_run_readonly(&bctx_bg, rid, cfg) {
+				missing.destroy()
+			} else {
+				missing_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+
+			mut writer := runs.open_run(&bctx_bg, rid, cfg)!
+			defer {
+				writer.destroy()
+			}
+			writer.close()!
+			trunc_cfg := runs.RunStoreConfig{
+				...cfg
+				journal_cfg: journal.JournalConfig{
+					...cfg.journal_cfg
+					recovery: .truncate_corrupt_tail
+				}
+			}
+			mut trunc_code := 0
+			if mut reader := runs.open_run_readonly(&bctx_bg, rid, trunc_cfg) {
+				reader.destroy()
+			} else {
+				ok = false
+				trunc_code = errors.code_of(err)
+				err_code = '${trunc_code}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			text_out = 'missing=${missing_code}|truncate=${trunc_code}'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -309,6 +409,7 @@ fn run_ai_runs_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	defer {
 		unsafe {
 			obs.free()
+			obs_map.free()
 			if err_code != '' {
 				err_code.free()
 			}
@@ -336,6 +437,9 @@ fn test_ai_runs_contract() ! {
 		'global-token-budget-exceeded-rejected',
 		'cross-tenant-resume-fails-closed',
 		'reserved-uncertain-step-blocks-auto-redispatch-until-reconciled',
+		'open-run-readonly-replays-and-blocks-mutations',
+		'open-run-readonly-rejects-missing-and-non-strict-recovery',
+		'lookup-recorded-owned-survives-session-destroy',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'ai-runs'
