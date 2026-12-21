@@ -12,6 +12,14 @@ fn test_boundary_predicates_and_version() {
 	assert !guarantees_cross_hardware_determinism()
 }
 
+fn test_safe_id_rejects_prompt_delimiters_but_keeps_uri_punctuation() {
+	assert is_safe_id('https://[2001:db8::1]:8443/models/v1.0-alpha_beta')
+	for invalid in ['<|assistant|>', '<s>', '<<SYS>>', '<start_of_turn>', 'a<b', 'a>b', 'a|b',
+		'a b', 'a\nb', 'a\x7fb', 'aé', '']! {
+		assert !is_safe_id(invalid)
+	}
+}
+
 fn test_taint_lattice_exhaustive_monotonicity() {
 	origins := [TrustOrigin.system_policy, .verified_manifest, .user_input, .retrieved_document,
 		.tool_output, .model_output, .physical_sensor, .synthetic_simulation]

@@ -10,8 +10,8 @@ overrides, approved `.drift/contracts/ai-*.toml` contracts.
   using the `.drift/profiles/ai-api@1.toml` profile.
 - Every contract declares explicit `scope.indirect = "none"`, explicit
   `bind.code` / `scope.code` entries verified via `drift sweep`, `writes = []`
-  on error-atomicity cases, and at most 12 cases per contract for card
-  readability.
+  on error-atomicity cases. Prefer small review cards; the `ai.eval` contract
+  spans dataset validation, regression evaluation, export, and text metrics.
 - Bridge tests live in `tools/drift/tests/` and import production modules with
   qualified `import ai.<submod>` paths; production code never imports `drift_v`.
 

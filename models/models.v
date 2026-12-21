@@ -101,9 +101,11 @@ pub enum CommercialUsePolicy {
 
 // ModelPolicy defines fail-closed admission rules enforced strictly before model load.
 // SHA-256 artifact digest verification is always unconditional.
+// A non-empty allowed_spdx_ids adds an exact, case-sensitive match requirement.
 pub struct ModelPolicy {
 pub:
 	allowed_licenses      []LicenseClass
+	allowed_spdx_ids      []string
 	allowed_quantizations []ai.QuantizationKind
 	commercial_policy     CommercialUsePolicy
 	max_artifact_bytes    u64
@@ -373,10 +375,25 @@ fn parse_tensor_specs(obj json.JsonView, key string) ![]TensorSpec {
 	return specs
 }
 
-// validate verifies that ModelLicense fields are explicitly populated.
+fn is_printable_spdx_id(id string) bool {
+	if id == '' {
+		return false
+	}
+	for b in id {
+		if b < 0x20 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// validate verifies required ModelLicense fields and printable ASCII in spdx_id.
 pub fn (l ModelLicense) validate() ! {
 	if l.spdx_id == '' || l.origin_url == '' || l.class == .unset {
 		return errors.new_literal(err_invalid_manifest, .invalid_input, 'model license requires spdx_id, origin_url, and class')
+	}
+	if !is_printable_spdx_id(l.spdx_id) {
+		return errors.new_literal(err_invalid_manifest, .invalid_input, 'model license spdx_id must be printable ASCII')
 	}
 }
 
@@ -599,6 +616,11 @@ pub fn (p ModelPolicy) validate() ! {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'model policy allowed_licenses must not contain .unset')
 		}
 	}
+	for id in p.allowed_spdx_ids {
+		if !is_printable_spdx_id(id) {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'model policy allowed_spdx_ids must contain non-empty printable ASCII')
+		}
+	}
 	for q in p.allowed_quantizations {
 		if q == .unset {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'model policy allowed_quantizations must not contain .unset')
@@ -659,7 +681,9 @@ pub fn verify_manifest(manifest Manifest, artifact_bytes []u8, policy ModelPolic
 	return verify_manifest_digest(manifest, actual_digest, u64(artifact_bytes.len), policy)
 }
 
-// verify_manifest_digest checks manifest against a precomputed SHA-256 digest and policy without buffering full bytes.
+// verify_manifest_digest checks a precomputed SHA-256 digest and byte count against the manifest and policy.
+// The caller must measure both from the same pinned file descriptor used to load the model, and prevent
+// modification between measurement and loading. Do not verify one descriptor and reopen by path to load.
 pub fn verify_manifest_digest(manifest Manifest, artifact_digest inspect.Digest, artifact_size_bytes u64, policy ModelPolicy) !ModelRef {
 	policy.validate()!
 	manifest.validate()!
@@ -680,6 +704,9 @@ pub fn verify_manifest_digest(manifest Manifest, artifact_digest inspect.Digest,
 	}
 	if !lic_ok {
 		return errors.new_literal(err_license_denied, .conflict, 'model license class denied by policy')
+	}
+	if policy.allowed_spdx_ids.len > 0 && manifest.license.spdx_id !in policy.allowed_spdx_ids {
+		return errors.new_literal(err_license_denied, .conflict, 'model license SPDX ID denied by policy')
 	}
 	if policy.commercial_policy == .require_commercial_allowed
 		&& !manifest.license.commercial_allowed {

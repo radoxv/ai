@@ -534,7 +534,23 @@ pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
 	if train_ds.split != .train || eval_ds.split == .train {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'split leakage check requires train vs non-train dataset')
 	}
-	slot_cap := index_table_cap(train_ds.examples.len)!
+	check_split_overlap(train_ds, eval_ds, 'train/eval unit_id leakage detected', 'train/eval content leakage detected')!
+}
+
+// check_disjoint_splits rejects shared unit IDs or content between any two
+// initialized datasets with distinct splits, in either order.
+pub fn check_disjoint_splits(left &Dataset, right &Dataset) ! {
+	if left == unsafe { nil } || !left.is_valid() || right == unsafe { nil } || !right.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'datasets must be initialized')
+	}
+	if left.split == right.split {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'split leakage check requires distinct dataset splits')
+	}
+	check_split_overlap(left, right, 'unit_id leakage detected across splits', 'content leakage detected across splits')!
+}
+
+fn check_split_overlap(left &Dataset, right &Dataset, unit_msg string, content_msg string) ! {
+	slot_cap := index_table_cap(left.examples.len)!
 	mask := u64(slot_cap - 1)
 	mut unit_slots := []int{len: slot_cap, cap: slot_cap}
 	mut hash_slots := []int{len: slot_cap, cap: slot_cap}
@@ -548,8 +564,8 @@ pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
 			hash_slots.free()
 		}
 	}
-	for i in 0 .. train_ds.examples.len {
-		uid := train_ds.examples[i].unit_id
+	for i in 0 .. left.examples.len {
+		uid := left.examples[i].unit_id
 		mut upos := int(fnv1a_64_str(uid) & mask)
 		for {
 			cur := unit_slots[upos]
@@ -557,12 +573,12 @@ pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
 				unit_slots[upos] = i + 1
 				break
 			}
-			if train_ds.examples[cur - 1].unit_id == uid {
+			if left.examples[cur - 1].unit_id == uid {
 				break
 			}
 			upos = int(u64(upos + 1) & mask)
 		}
-		hval := train_ds.item_hashes[i]
+		hval := left.item_hashes[i]
 		mut hpos := int(digest_hash_u64(hval) & mask)
 		for {
 			cur := hash_slots[hpos]
@@ -570,47 +586,47 @@ pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
 				hash_slots[hpos] = i + 1
 				break
 			}
-			if digests_equal(train_ds.item_hashes[cur - 1], hval) {
+			if digests_equal(left.item_hashes[cur - 1], hval) {
 				break
 			}
 			hpos = int(u64(hpos + 1) & mask)
 		}
 	}
-	mut best_train := train_ds.examples.len
-	mut best_eval := eval_ds.examples.len
+	mut best_left := left.examples.len
+	mut best_right := right.examples.len
 	mut best_is_content := false
-	for j in 0 .. eval_ds.examples.len {
-		uid := eval_ds.examples[j].unit_id
+	for j in 0 .. right.examples.len {
+		uid := right.examples[j].unit_id
 		mut upos := int(fnv1a_64_str(uid) & mask)
 		for {
 			cur := unit_slots[upos]
 			if cur == 0 {
 				break
 			}
-			if train_ds.examples[cur - 1].unit_id == uid {
+			if left.examples[cur - 1].unit_id == uid {
 				ti := cur - 1
-				if ti < best_train || (ti == best_train && (j < best_eval
-					|| (j == best_eval && best_is_content))) {
-					best_train = ti
-					best_eval = j
+				if ti < best_left || (ti == best_left && (j < best_right
+					|| (j == best_right && best_is_content))) {
+					best_left = ti
+					best_right = j
 					best_is_content = false
 				}
 				break
 			}
 			upos = int(u64(upos + 1) & mask)
 		}
-		hval := eval_ds.item_hashes[j]
+		hval := right.item_hashes[j]
 		mut hpos := int(digest_hash_u64(hval) & mask)
 		for {
 			cur := hash_slots[hpos]
 			if cur == 0 {
 				break
 			}
-			if digests_equal(train_ds.item_hashes[cur - 1], hval) {
+			if digests_equal(left.item_hashes[cur - 1], hval) {
 				ti := cur - 1
-				if ti < best_train || (ti == best_train && j < best_eval) {
-					best_train = ti
-					best_eval = j
+				if ti < best_left || (ti == best_left && j < best_right) {
+					best_left = ti
+					best_right = j
 					best_is_content = true
 				}
 				break
@@ -618,11 +634,11 @@ pub fn check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) ! {
 			hpos = int(u64(hpos + 1) & mask)
 		}
 	}
-	if best_train < train_ds.examples.len {
+	if best_left < left.examples.len {
 		if best_is_content {
-			return errors.new_literal(err_data_leakage, .conflict, 'train/eval content leakage detected')
+			return errors.new_literal(err_data_leakage, .conflict, content_msg)
 		}
-		return errors.new_literal(err_data_leakage, .conflict, 'train/eval unit_id leakage detected')
+		return errors.new_literal(err_data_leakage, .conflict, unit_msg)
 	}
 }
 

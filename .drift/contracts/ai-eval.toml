@@ -142,8 +142,15 @@ then.int_output = 100
 then.int_secondary = 10
 then.bool_output = true
 
+[cases.disjoint-validation-holdout-rejects-unit-and-content-leakage]
+at = ["unit"]
+writes = []
+when.operation = "eval_disjoint_splits"
+when.text_arg = "shared question"
+then.items = [0, 0, 151004, 151004, 151003, 151002]
+
 [approval]
-behavior_ref = "dr2b:6a3d991d41db"
+behavior_ref = "dr2b:f9d2b96a90aa"
 assurance_ref = "dr2a:ead083e32d30"
 by = "Lukasz Radkiewicz"
-at = 2026-12-15T14:25:11Z
+at = 2026-12-21T02:20:38Z

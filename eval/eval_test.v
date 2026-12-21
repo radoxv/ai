@@ -75,6 +75,55 @@ fn test_split_leakage_detected() ! {
 	}
 }
 
+fn single_example_split(split DatasetSplit, id string, input string) !Dataset {
+	examples := [Example{
+		unit_id:       id
+		input_text:    input
+		expected_text: 'answer'
+		split:         split
+	}]
+	defer {
+		unsafe { examples.free() }
+	}
+	return new_dataset('ds', 'v1', split, examples)
+}
+
+fn test_disjoint_splits_supports_validation_and_holdout() ! {
+	mut left := single_example_split(.validation, 'u1', 'question')!
+	defer {
+		left.destroy()
+	}
+	mut disjoint := single_example_split(.holdout, 'u2', 'distinct')!
+	defer {
+		disjoint.destroy()
+	}
+	check_disjoint_splits(&left, &disjoint)!
+	check_disjoint_splits(&disjoint, &left)!
+	mut same_unit := single_example_split(.holdout, 'u1', 'distinct')!
+	defer {
+		same_unit.destroy()
+	}
+	assert_disjoint_split_error(&left, &same_unit, err_data_leakage, .conflict)
+	mut same_content := single_example_split(.holdout, 'u2', 'question')!
+	defer {
+		same_content.destroy()
+	}
+	assert_disjoint_split_error(&same_content, &left, err_data_leakage, .conflict)
+	assert_disjoint_split_error(&left, &left, err_invalid_input, .invalid_input)
+	uninitialized := Dataset{}
+	assert_disjoint_split_error(&left, &uninitialized, err_uninitialized, .invalid_input)
+}
+
+fn assert_disjoint_split_error(left &Dataset, right &Dataset, code int, category errors.Code) {
+	if _ := check_disjoint_splits(left, right) {
+		assert false
+	} else {
+		assert errors.code_of(err) == code
+		assert errors.category_of(err) == category
+		errors.destroy_error(err)
+	}
+}
+
 fn test_run_suite_pass_and_regressed() ! {
 	ctx := bctx.background()
 	mut exs := [

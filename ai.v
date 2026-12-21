@@ -192,13 +192,14 @@ pub fn quantization_name(q QuantizationKind) string {
 	}
 }
 
-// is_safe_id validates a non-empty bounded ASCII identifier without control characters.
+// is_safe_id validates a non-empty bounded printable ASCII identifier without
+// whitespace or prompt delimiter characters (<, >, |).
 pub fn is_safe_id(s string) bool {
 	if s == '' || s.len > 128 {
 		return false
 	}
 	for b in s {
-		if b < 0x21 || b > 0x7e {
+		if b < 0x21 || b > 0x7e || b == `<` || b == `>` || b == `|` {
 			return false
 		}
 	}

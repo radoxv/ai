@@ -59,6 +59,31 @@ fn make_bridge_policy(tok_id string) models.ModelPolicy {
 	}
 }
 
+// An empty input selects the omitted allowlist. Each sub-run starts with a
+// fresh registry so its length detects a partial admission on error.
+fn observe_spdx_admission(id string, manifest models.Manifest, bytes []u8, policy models.ModelPolicy) !(int, int) {
+	mut registry := models.new_registry(models.RegistryConfig{ max_models: 1 })!
+	defer {
+		registry.destroy()
+	}
+	ids := if id == '' { []string{} } else { [id] }
+	defer {
+		unsafe { (&array(&ids)).free() }
+	}
+	restricted := models.ModelPolicy{
+		...policy
+		allowed_spdx_ids: ids
+	}
+	if mut model := registry.admit(manifest, bytes, restricted) {
+		model.destroy()
+		return 0, registry.len()
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return code, registry.len()
+	}
+}
+
 fn run_ai_models_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -71,6 +96,10 @@ fn run_ai_models_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut bool_sec := false
 	mut text_out := ''
 	observed_writes := []string{}
+	mut items_out := []json2.Any{}
+	defer {
+		unsafe { items_out.free() }
+	}
 
 	payload := [u8(1), 2, 3, 4]
 	defer {
@@ -85,6 +114,39 @@ fn run_ai_models_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	}
 
 	match op {
+		'models_spdx_allowlist' {
+			samples := ctx.when_any(case_id, 'samples')!.as_array()
+			items_out = []json2.Any{cap: samples.len * 2}
+			manifest := make_bridge_manifest(payload, .fp16, .permissive_oss, true, 'tok-v1')
+			defer {
+				unsafe {
+					manifest.inputs.free()
+					manifest.outputs.free()
+				}
+			}
+			for sample in samples {
+				code, len := observe_spdx_admission(sample.str(), manifest, payload, pol)!
+				items_out << json2.Any(code)
+				items_out << json2.Any(len)
+			}
+		}
+		'models_spdx_charset' {
+			samples := ctx.when_any(case_id, 'samples')!.as_array()
+			items_out = []json2.Any{cap: samples.len}
+			for sample in samples {
+				license := models.ModelLicense{
+					spdx_id:    sample.str()
+					origin_url: 'https://example.org/model'
+					class:      .permissive_oss
+				}
+				mut code := 0
+				license.validate() or {
+					code = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				items_out << json2.Any(code)
+			}
+		}
 		'models_zero_policy' {
 			zp := models.ModelPolicy{}
 			if _ := zp.validate() {
@@ -255,6 +317,9 @@ fn run_ai_models_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['bool_output'] = json2.Any(bool_out)
 	obs_map['bool_secondary'] = json2.Any(bool_sec)
 	obs_map['text_output'] = json2.Any(text_out)
+	if items_out.len > 0 {
+		obs_map['items'] = json2.Any(items_out)
+	}
 	obs := json2.Any(obs_map).json_str()
 	defer {
 		unsafe {
@@ -281,6 +346,8 @@ fn test_ai_models_contract() ! {
 	cases := [
 		'zero-policy-fails-closed',
 		'valid-manifest-and-digest-admitted',
+		'spdx-allowlist-is-optional-exact-and-atomic',
+		'spdx-id-rejects-non-printable-ascii',
 		'tampered-artifact-digest-rejected-atomically',
 		'disallowed-license-rejected-atomically',
 		'disallowed-quantization-rejected',

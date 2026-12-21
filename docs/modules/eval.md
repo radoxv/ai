@@ -18,7 +18,7 @@ runtime dependency on `plumbline`.
 
 - Honest boundary predicates: `depends_on_plumbline_runtime() == false`, `single_trial_is_statistical_proof() == false`
 - `DatasetSplit`, `MetricKind` (includes `.wer`, `.cer`), `JudgeKind`, `RegressionVerdict`
-- `Example` (`validate() !`), `Dataset` (`new_dataset`, `len`, `at`, `digest`, `destroy`), `check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) !`
+- `Example` (`validate() !`), `Dataset` (`new_dataset`, `len`, `at`, `digest`, `destroy`), `check_no_split_leakage(train_ds &Dataset, eval_ds &Dataset) !`, `check_disjoint_splits(left &Dataset, right &Dataset) !`
 - `ScoreFn`, `ScorerRef` (`validate() !`), `TraceRecord` (redacted, `secrets_redacted == true`), `RegressionPolicy` (`validate() !`), `EvalReport` (`destroy`)
 - `run_suite(ctx &bctx.Context, ds &Dataset, outputs []string, scorer ScorerRef, policy RegressionPolicy, redaction errors.RedactionPolicy) !EvalReport`
 - **WER / CER sequence metrics (`eval/error_rate.v`):**
@@ -39,7 +39,7 @@ runtime dependency on `plumbline`.
 
 ## Invariants & Ownership
 
-- `check_no_split_leakage` fails closed (`err_data_leakage`) if any `unit_id` or `content_digest` appears in both training and evaluation splits.
+- `check_no_split_leakage` fails closed (`err_data_leakage`) if any `unit_id` or `content_digest` appears in both training and evaluation splits. `check_disjoint_splits` applies the same overlap checks to any pair of distinct splits, in either order (e.g. validation and holdout).
 - `compute_wer` / `compute_cer` use `O(min(m, n))` single-row `(cost, S, D, I)` DP with deterministic `(cost, del, ins, sub)` tie-breaking, explicit `codec.text.UnicodeProfile` NFC/grapheme segmentation (`nfc_ascii_lower` applies canonical-equivalence-preserving `NFD -> ascii_lower -> NFC`, enforcing `max_combining_run = 128` via `err_limit_exceeded`), strictly finite empty-reference policies (`.unset` fails closed even on non-empty corpora; never `+Inf` or `NaN`), and micro-averaged corpus ratios (`total_edits / total_ref_units`).
 - `export_riskweir_neutral_jsonl` never fabricates seeds, digests, timestamps, or attestations; duplicate `unit_id` or `attempt_id` within a batch and invalid UTC RFC3339 `Z` timestamps fail closed.
 - Traces redact secrets via `base.errors.RedactionPolicy`; raw secret values never enter `TraceRecord`.
