@@ -3,6 +3,10 @@
 All notable changes to `radoxv/ai` are documented in this file.
 Release timestamps live in Git tags and GitHub Releases.
 
+## [Unreleased]
+
+- Decode tokens directly into non-overlapping caller buffers, remove inference scratch-wrapper allocation, and update vlint, DRIFT, and shared CI pins.
+
 ## 0.3.1
 - **Hardening & fail-closed bug fixes across modules (zero `.drift/` contract drift, 0 ASan/LSan/UBSan/TSan issues under `-gc none`):**
   - **`ai.agents` / `ai.toolcall` / `ai.guard`:** Fail closed when replaying `.failed` `.request_tool` steps instead of treating them as succeeded; bind `approval_required` pauses to the registered tool's declared `effect_kind` and `required_right` via `ToolRegistry.effect_kind_of` / `required_right_of`; select eligible unconsumed, unexpired approvals via `Guard.is_approval_eligible` (supporting repeated identical-effect steps on resume and avoiding borrowed-string use-after-free when `AgentOutcome.destroy()` runs after `Guard.register_approval`); verify caller-supplied approval digest alongside Guard-owned records in `Guard.authorize`; add `ApprovalToken.matches_effect`; enforce `ApprovalIssuerConfig.max_approvals` in `ApprovalIssuer.issue`.

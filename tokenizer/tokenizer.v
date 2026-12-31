@@ -951,48 +951,95 @@ fn checked_add_decoded_bytes(total int, piece int) !int {
 	return total + piece
 }
 
+fn (t &Tokenizer) decoded_size_and_validity(ids []TokenId) !(int, bool) {
+	mut total := 0
+	mut pending := [4]u8{}
+	mut used := 0
+	mut width := 0
+	mut valid := true
+	for id in ids {
+		s, b, is_byte := t.resolve_token_text(id)!
+		total = checked_add_decoded_bytes(total, if is_byte { 1 } else { s.len })!
+		if !valid {
+			continue
+		}
+		if !is_byte {
+			// Vocabulary and special-token strings are already valid standalone UTF-8.
+			valid = used == 0 || s.len == 0
+			continue
+		}
+		if used == 0 {
+			width = utf8_char_len(b)
+			if width == 1 {
+				continue
+			}
+		}
+		pending[used] = b
+		used++
+		if used == width {
+			raw := unsafe { (&pending[0]).vbytes(width) }
+			text.view_bytes(raw) or {
+				errors.destroy_error(err)
+				valid = false
+			}
+			used = 0
+		}
+	}
+	return total, valid && used == 0
+}
+
+fn token_ids_overlap_output(ids []TokenId, dst []u8, written int) bool {
+	src := uint(ids.data)
+	out := uint(dst.data)
+	return if src < out {
+		out - src < uint(ids.len) * sizeof(TokenId)
+	} else {
+		src - out < uint(written)
+	}
+}
+
 // decode_into writes decoded UTF-8 bytes for ids into dst without partial mutation on error.
 pub fn (t &Tokenizer) decode_into(ids []TokenId, mut dst []u8) !int {
 	if !t.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'tokenizer is not initialized')
 	}
-	mut total := 0
-	for id in ids {
-		s, _, is_byte := t.resolve_token_text(id)!
-		piece := if is_byte { 1 } else { s.len }
-		total = checked_add_decoded_bytes(total, piece)!
-	}
+	total, valid_utf8 := t.decoded_size_and_validity(ids)!
 	if dst.len < total {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small')
 	}
-	if total == 0 {
-		return 0
+	if !valid_utf8 {
+		return errors.new_literal(err_invalid_utf8, .invalid_input, 'decoded tokens do not form valid utf-8')
 	}
-	mut tmp := []u8{len: total, cap: total}
-	defer {
-		unsafe { tmp.free() }
+	if total > 0 && token_ids_overlap_output(ids, dst, total) {
+		// vlint:allow(mem-into-direct-alloc): Variable-width output can overwrite unread aliased token IDs.
+		mut tmp := []u8{len: total, cap: total}
+		defer {
+			unsafe { tmp.free() }
+		}
+		t.write_decoded_tokens(ids, mut tmp)!
+		for i in 0 .. total {
+			dst[i] = tmp[i]
+		}
+	} else {
+		t.write_decoded_tokens(ids, mut dst)!
 	}
+	return total
+}
+
+fn (t &Tokenizer) write_decoded_tokens(ids []TokenId, mut dst []u8) ! {
 	mut pos := 0
 	for id in ids {
 		s, byte_val, is_byte := t.resolve_token_text(id)!
 		if is_byte {
-			tmp[pos] = byte_val
+			dst[pos] = byte_val
 			pos++
 		} else {
 			for i := 0; i < s.len; i++ {
-				tmp[pos + i] = s[i]
+				dst[pos + i] = s[i]
 			}
 			pos += s.len
 		}
 	}
-	text.view_bytes(tmp) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_invalid_utf8, .invalid_input, 'decoded tokens do not form valid utf-8')
-	}
-	for i := 0; i < total; i++ {
-		dst[i] = tmp[i]
-	}
-	return total
 }
 
 // decode converts TokenIds into an owned valid UTF-8 string.
