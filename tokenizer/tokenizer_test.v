@@ -249,6 +249,26 @@ fn test_stream_decoder_split_utf8_and_truncated_finalize() {
 		unsafe { emoji_ids.free() }
 	}
 	assert emoji_ids.len == 4
+	mut decoded := [u8(0x41), 0x42, 0x43, 0x44, 0x45]
+	defer {
+		unsafe { decoded.free() }
+	}
+	// Two valid fallback bytes followed by a vocabulary token would truncate the code point.
+	bad_ids := [emoji_ids[0], emoji_ids[1], TokenId(0)]
+	defer {
+		unsafe { bad_ids.free() }
+	}
+	if _ := tok.decode_into(bad_ids, mut decoded) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_utf8
+		errors.destroy_error(err)
+	}
+	assert decoded[0] == 0x41 && decoded[1] == 0x42 && decoded[2] == 0x43
+	assert decoded[3] == 0x44 && decoded[4] == 0x45
+	n := tok.decode_into(emoji_ids, mut decoded) or { panic(err) }
+	assert n == 4 && decoded[0] == 0xf0 && decoded[1] == 0x9f
+	assert decoded[2] == 0x98 && decoded[3] == 0x80 && decoded[4] == 0x45
 
 	mut sd := new_stream_decoder(16) or {
 		errors.destroy_error(err)
@@ -307,6 +327,10 @@ fn test_stream_decoder_split_utf8_and_truncated_finalize() {
 		assert errors.category_of(err) == .corrupt
 		errors.destroy_error(err)
 	}
+
+	mut aliased_dst := unsafe { (&u8(emoji_ids.data) + sizeof(TokenId)).vbytes(4) }
+	n_alias := tok.decode_into(emoji_ids, mut aliased_dst) or { panic(err) }
+	assert n_alias == 4 && aliased_dst == decoded[..4]
 }
 
 fn test_high_valued_token_id_no_negative_narrowing() {

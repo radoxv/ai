@@ -556,21 +556,16 @@ pub fn (s &Session) run_into(ctx &bctx.Context, inputs []TensorInput, mut dst te
 			lease.release()
 		}
 	}
-	mut s_arr := []tensor.Tensor[f64]{len: 1, cap: 1}
-	s_arr[0] = tensor.zeros[f64](s.output_spec.shape, s.output_spec.order) or {
-		unsafe { s_arr.free() }
+	// Provider errors, invalid output and late cancellation must not touch dst.
+	mut scratch := tensor.zeros[f64](s.output_spec.shape, s.output_spec.order) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'failed to allocate scratch output')
 	}
-	if _ := run_provider_to_scratch(s, ctx, inputs, mut s_arr[0], mut dst) {
-		s_arr[0].destroy()
-		unsafe { s_arr.free() }
-		return out_bytes
-	} else {
-		s_arr[0].destroy()
-		unsafe { s_arr.free() }
-		return err
+	defer {
+		scratch.destroy()
 	}
+	run_provider_to_scratch(s, ctx, inputs, mut scratch, mut dst)!
+	return out_bytes
 }
 
 fn (s &Session) run_alloc_impl(ctx &bctx.Context, inputs []TensorInput, mut budget resources.Budget, retain_lease bool) !TensorOutput {
