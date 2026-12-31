@@ -5,6 +5,8 @@ Release timestamps live in Git tags and GitHub Releases.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 55% line coverage per executable library source file.
+
 ## 0.3.2
 
 - Decode tokens directly into non-overlapping caller buffers, remove inference scratch-wrapper allocation, and update vlint, DRIFT, and shared CI pins.
